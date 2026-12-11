@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Short-TTL 429 / transient error circuit-breaker state manager.
 
-State file location: ${FLEET_STATE_DIR:-~/.local/state/fleet}/cooldown.json
+State file location: ${FLEET_STATE_DIR:-<main-repo-root>/.runtime}/cooldown.json
 
 Usage:
   cooldown.py set <target> --seconds <N> [--reason '<msg>'] [--json]
@@ -20,12 +20,46 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
+def _git_common_dir(repo_root: Path) -> Optional[Path]:
+    """Return the git common dir for repo_root, resolving linked worktrees."""
+    entry = repo_root / ".git"
+    try:
+        if entry.is_dir():
+            return entry
+        if not entry.is_file():
+            return None
+        for line in entry.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("gitdir:"):
+                continue
+            git_dir = Path(line[len("gitdir:"):].strip())
+            if not git_dir.is_absolute():
+                git_dir = (repo_root / git_dir).resolve()
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                common = commondir_file.read_text(encoding="utf-8").strip()
+                if common:
+                    return (git_dir / common).resolve()
+            return git_dir
+    except OSError:
+        return None
+    return None
+
+
+def default_state_dir(repo_root: Optional[Path] = None) -> Path:
+    """Return the default runtime state dir, rooted at the main repository checkout."""
+    root = Path(__file__).resolve().parent.parent if repo_root is None else Path(repo_root)
+    common = _git_common_dir(root)
+    if common is not None:
+        root = common.parent
+    return root / ".runtime"
+
+
 def state_path(state_dir: Optional[Path] = None) -> Path:
     if state_dir is not None:
         base = Path(state_dir)
     else:
         env_dir = os.environ.get("FLEET_STATE_DIR")
-        base = Path(env_dir).expanduser() if env_dir else (Path.home() / ".local" / "state" / "fleet")
+        base = Path(env_dir).expanduser() if env_dir else default_state_dir()
     return base / "cooldown.json"
 
 

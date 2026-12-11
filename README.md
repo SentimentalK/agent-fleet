@@ -79,6 +79,7 @@ cp secrets/layout.local.example.yaml secrets/layout.local.yaml
 ./bin/fleet cooldown set "Antigravity / gemini-4-neon" --seconds 600 --reason "HTTP 429"
 ./bin/fleet cooldown list
 ./bin/fleet cooldown clear "Antigravity / gemini-4-neon"
+# Cooldown state defaults to <main-repo-root>/.runtime/cooldown.json (FLEET_STATE_DIR overrides)
 
 # Preview or apply bot symlinks and templates (supports FLEET_CODES_DIR override)
 ./bin/fleet bootstrap --list
