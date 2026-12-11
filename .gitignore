@@ -17,6 +17,7 @@ secrets/*.local.yaml
 local/
 
 # Runtime / ephemeral state
+.runtime/
 state/
 cooldown.json
 *.state.json

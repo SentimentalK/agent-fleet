@@ -8,6 +8,7 @@ Public-safe personal AI control plane: bot definitions, minimal static model/com
 - **Live state** (installed agents, active subscriptions, quotas, Antigravity buckets, 429 cooldowns, Instabox/Modal/Infisical/telemetry health) is **always calculated on the fly** via deterministic CLI scripts.
 - **Public-repo safe by default:** no usernames, private hostnames, Tailscale IPs, or secret values are tracked in git. Host-specific overrides live in gitignored `*.local.yaml` files (`policy/models.local.yaml`, `policy/compute.local.yaml`, `secrets/layout.local.yaml`) which are deep-merged automatically at runtime.
 - **Cost & privacy routing defaults:** when `--profile` is omitted, `--repo public` defaults to `lite` (`OpenCode Go / opencode-go/deepseek-v4.1-flash`) and `--repo private` defaults to `pro` (`allowed_repos: all`, e.g. `Antigravity`).
+- **Runtime directory contract:** unpublished dev projects and orchestration scratch artifacts (specs, logs, caches, local run data) stay in the target repo's gitignored `.runtime/`, never in `$HOME` / `~/.local/state/`; published desktop apps or long-running services may live under `$HOME`, but each product owns exactly one single-root directory (OS-conventional, `<APP>_HOME`-overridable) and must not scatter across multiple dirs.
 
 ## Repository Boundaries
 
