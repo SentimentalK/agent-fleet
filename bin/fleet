@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: fleet <command> [args...]
+
+Commands:
+  probe      On-the-fly live discovery and dispatch candidate selection
+  doctor     Deterministic health check for bots, models, compute, and auth
+  cooldown   Manage short-TTL 429 / transient error circuit-breaker entries
+  bootstrap  Idempotently preview or apply bot symlinks and templates
+EOF
+}
+
+if [[ $# -lt 1 ]]; then
+  usage >&2
+  exit 2
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+  probe)
+    exec python3 "$REPO_ROOT/tools/probe.py" "$@"
+    ;;
+  doctor)
+    exec python3 "$REPO_ROOT/tools/doctor.py" "$@"
+    ;;
+  cooldown)
+    exec python3 "$REPO_ROOT/tools/cooldown.py" "$@"
+    ;;
+  bootstrap)
+    exec python3 "$REPO_ROOT/bots/bootstrap.py" "$@"
+    ;;
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "error: unknown command '$cmd'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

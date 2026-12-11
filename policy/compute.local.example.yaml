@@ -1,0 +1,14 @@
+# Example host-specific compute override.
+# Copy to policy/compute.local.yaml (gitignored) and customize for your machines.
+
+environments:
+  local:
+    host: my-workstation
+  k3s:
+    nodes:
+      - k3s-control
+      - k3s-worker-1
+
+telemetry:
+  vm_url: "http://192.0.2.10:30428"
+  health_path: "/health"

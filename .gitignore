@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local secrets & environment projections
+.env
+.env.*
+*.local
+
+# Host-specific & private local overlays (never committed)
+policy/*.local.yaml
+secrets/*.local.yaml
+local/
+
+# Runtime / ephemeral state
+state/
+cooldown.json
+*.state.json
+.fleet/
+*.bak

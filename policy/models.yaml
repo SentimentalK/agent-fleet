@@ -1,0 +1,179 @@
+# Static model pool policy.
+# Holds slow-changing plan policies, privacy rules, and routing profiles ONLY.
+# Live availability, sign-in status, quotas, buckets, and 429 cooldowns are probed on the fly by tools/probe.py.
+# Override or extend locally in gitignored policy/models.local.yaml.
+
+default_effort: high
+quota_threshold_percent: 95
+default_profile_by_repo:
+  public: lite
+  private: pro
+
+constraints:
+  - "Public repositories (--repo public) default to profile 'lite' (OpenCode Go / opencode-go/deepseek-v4.1-flash) when --profile is omitted."
+  - "Private repositories (--repo private) default to profile 'pro' and MUST strictly filter to plans with allowed_repos: all (e.g. Antigravity, Claude)."
+  - "public_only plans (e.g. OpenCode Go / DeepSeek) are never eligible for private repositories."
+
+plans:
+  Antigravity:
+    agent: antigravity
+    account_key: antigravity
+    tier: pro
+    allowed_repos: all
+    purpose: "Primary/fallback pro pool covering both Gemini 4 and 3p Claude/GPT buckets for Conductor, Master, private repos, and review."
+    buckets:
+      gemini:
+        - gemini-5h
+        - gemini-weekly
+      3p:
+        - 3p-5h
+        - 3p-weekly
+    models:
+      - id: claude-opus-5-5
+        bucket: 3p
+        effort: high
+      - id: claude-sonnet-5-5
+        bucket: 3p
+        effort: high
+      - id: gemini-4-neon
+        bucket: gemini
+        effort: high
+      - id: gemini-4-carbon
+        bucket: gemini
+        effort: high
+      - id: gemini-4-hydrogen
+        bucket: gemini
+        effort: medium
+    notes:
+      - "Quota is split into two independent bucket groups in Orca: gemini (gemini-5h, gemini-weekly) and 3p (3p-5h, 3p-weekly)."
+      - "Valid pro candidate for Master, Conductor, and private repositories even when standalone Claude CLI is signed out."
+
+  Claude:
+    agent: claude
+    account_key: claude
+    tier: pro
+    allowed_repos: all
+    purpose: "High-difficulty architecture, exploratory product decisions, private repos, and high-risk visual/code review."
+    models:
+      - id: claude-fable-5-2
+      - id: claude-opus-5-5
+      - id: claude-sonnet-5-5
+      - id: claude-haiku-5-5
+    notes:
+      - "If Claude reports payment/subscription or sign-in error, skip the plan rather than retrying."
+      - "Shared quota with Conductor and Master; keep headroom."
+
+  OpenCode Go:
+    agent: omp
+    account_key: opencodeGo
+    tier: lite
+    allowed_repos: public_only
+    purpose: "Low-cost coding, tests, scripts, independent review, and lite full-stack on public repositories only."
+    models:
+      - id: opencode-go/deepseek-v4.1-flash
+    notes:
+      - "Invoke via omp only (not opencode CLI); restrict to opencode-go/deepseek-v4.1-flash."
+      - "Verify output within 10 minutes of dispatch; pass /dev/null to stdin for headless omp -p."
+      - "Public repositories only; never dispatch on private repos."
+
+  Cursor:
+    agent: cursor
+    account_key: cursor
+    tier: specialized
+    allowed_repos: all
+    purpose: "Specialized visual/artistic tasks only; excluded from general coding and orchestration pools."
+    models:
+      - id: grok-4.7
+    notes:
+      - "High orchestration interruption rate via CLI; keep out of routine coding/review routing."
+
+agents:
+  antigravity:
+    effort_mode: flag
+  claude:
+    effort_mode: flag
+  omp:
+    effort_mode: flag
+  cursor:
+    effort_mode: model_suffix
+
+role_aliases:
+  conductor: Conductor
+  resume-conductor: "续跑 Conductor"
+  master: Master
+  coding: "编码、测试、脚本"
+  vision: "看图"
+  hard: "困难实现、高风险 Review"
+  review: "独立 Review"
+  autonomous: "自主 Worker"
+
+profiles:
+  pro:
+    description: "Primary profile: prefers pro plans (Claude / Antigravity) for Conductor, Master, and private repos; allows lite for public coding, tests, and independent review."
+    allowed_tiers:
+      - pro
+      - lite
+    routing:
+      Conductor:
+        - "Claude / claude-fable-5-2"
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "续跑 Conductor":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      Master:
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "编码、测试、脚本":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+        - "Antigravity / gemini-4-neon"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Claude / claude-haiku-5-5"
+      "看图":
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "Claude / claude-haiku-5-5"
+      "困难实现、高风险 Review":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "独立 Review":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+        - "Antigravity / gemini-4-neon"
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Claude / claude-opus-5-5"
+      "自主 Worker":
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "Claude / claude-opus-5-5"
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+
+  lite:
+    description: "Low-cost full-stack profile for public repositories: uses lite tier only."
+    allowed_tiers:
+      - lite
+    routing:
+      Conductor:
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "续跑 Conductor":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      Master:
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "编码、测试、脚本":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "困难实现、高风险 Review":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "独立 Review":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "自主 Worker":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"

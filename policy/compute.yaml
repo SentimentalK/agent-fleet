@@ -1,0 +1,50 @@
+# Static compute routing policy across 4 generic execution environments.
+# Live reachability, auth status, and running sandboxes are probed on the fly by tools/probe.py.
+# Override hostnames, cluster nodes, and telemetry.vm_url in gitignored policy/compute.local.yaml
+# (see policy/compute.local.example.yaml).
+
+environments:
+  local:
+    host: local-workstation
+    role: "Interactive workstation, daytime development, and local GPU."
+    best_for:
+      - "Interactive Orca sessions, GUI/browser work, and quick local edits/tests"
+      - "Short daytime CUDA / GPU experiments"
+    avoid:
+      - "Overnight heavy jobs (workstation may sleep overnight)"
+      - "Large multi-process memory batch jobs that compete with interactive RAM/VRAM"
+
+  instabox:
+    role: "Isolated cloud Linux sandboxes for builds, tests, and long-running engineering tasks."
+    cli: instabox
+    best_for:
+      - "Clean, reproducible builds and heavy test suites"
+      - "Long-running dev/CI workloads that should not compete with local workstation RAM/VRAM"
+    avoid:
+      - "Tasks requiring local GUI or host-only hardware"
+
+  modal:
+    role: "Serverless overnight CPU/GPU batch compute ($30/mo Starter free tier)."
+    cli: modal
+    cli_fallback: "~/.venvs/modal/bin/modal"
+    best_for:
+      - "Overnight training, batch inference, and large-scale rendering/scraping jobs"
+      - "Burst CPU/GPU workloads exceeding local VRAM or RAM"
+    avoid:
+      - "Interactive shell sessions or always-on web services"
+
+  k3s:
+    cluster: homelab-k3s
+    nodes:
+      - node-0
+      - node-1
+    role: "Production homelab Kubernetes cluster."
+    best_for:
+      - "Always-on production services and scheduled cluster workloads"
+    avoid:
+      - "Ad-hoc builds, interactive compilation, or experimental agent sandboxes"
+
+telemetry:
+  # Leave empty in the public repository; set your local/Tailscale endpoint in policy/compute.local.yaml.
+  vm_url: ""
+  health_path: "/health"
