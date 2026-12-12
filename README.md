@@ -32,7 +32,7 @@ agent-fleet/
 │       ├── SOUL.md                    # Canonical Chief of Staff bot persona & routing rules
 │       └── MEMORY.template.md         # Minimal pointer template for ~/.orca/bots/chief-of-staff/MEMORY.md
 ├── policy/
-│   ├── models.yaml                    # Static model plans, privacy constraints, and pro/lite profiles
+│   ├── models.yaml                    # Static model plans, privacy constraints, and pro/lite/brain profiles with profile_matrix
 │   ├── compute.yaml                   # Generic 4-environment compute routing policy
 │   └── compute.local.example.yaml     # Example gitignored policy/compute.local.yaml override
 ├── secrets/
@@ -86,6 +86,27 @@ cp secrets/layout.local.example.yaml secrets/layout.local.yaml
 ./bin/fleet bootstrap --list
 ./bin/fleet bootstrap --bot chief-of-staff --dry-run
 ./bin/fleet bootstrap --bot chief-of-staff --apply
+```
+
+## Two-axis routing (visibility × cognitive tier)
+
+Repo visibility is the privacy hard gate; cognitive tier (`hands` execution vs. `brain` 0→1 thinking) is the
+capability/cost selector. When `--profile` is omitted, the matrix picks the profile:
+
+| repo \ tier | `hands` | `brain` |
+| --- | --- | --- |
+| `public` | `lite` | `brain` |
+| `private` | `pro` | `brain` |
+
+Precedence: explicit `--profile` > matrix > legacy repo default. Tier comes from `--cognitive-tier`, else
+`--task-nature`, else a brain-native role. The `brain` profile is pro-tier only and never falls back to
+`lite`: with no frontier candidate the probe exits 1 (fails closed) rather than silently handing Brain work
+to Hands.
+
+```bash
+./bin/fleet probe --task-nature research --repo public
+./bin/fleet probe --cognitive-tier brain --role Conductor --repo private
+./bin/fleet probe --task-nature implement --repo public
 ```
 
 ## Testing

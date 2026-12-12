@@ -3,7 +3,7 @@
 
 Usage:
   probe.py --all [--json]
-  probe.py --profile <pro|lite> --role <role> [--repo <public|private>] [--json]
+  probe.py [--profile <pro|lite|brain>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private>] [--json]
   probe.py --compute [--json]
 
 Reads minimal static policies from policy/models.yaml and policy/compute.yaml,
@@ -386,6 +386,89 @@ def resolve_profile_name(
     return "pro" if repo_vis == "private" else "lite"
 
 
+def resolve_routing_context(
+    models_cfg: Dict[str, Any],
+    *,
+    profile_name: Optional[str],
+    role_name: Optional[str],
+    task_nature: Optional[str],
+    cognitive_tier: Optional[str],
+    repo_vis: str,
+) -> Dict[str, Any]:
+    tiers = models_cfg.get("cognitive_tiers") or {}
+    if cognitive_tier is not None and cognitive_tier not in tiers:
+        raise ValueError(
+            f"unknown cognitive tier: {cognitive_tier} (available: {', '.join(tiers) or 'none'})"
+        )
+
+    nature_tier: Optional[str] = None
+    nature_role: Optional[str] = None
+    if task_nature is not None:
+        natures = models_cfg.get("task_natures") or {}
+        if task_nature not in natures:
+            raise ValueError(
+                f"unknown task nature: {task_nature} (available: {', '.join(natures) or 'none'})"
+            )
+        nature_cfg = natures[task_nature] or {}
+        nature_tier = nature_cfg.get("cognitive_tier")
+        nature_role = nature_cfg.get("role")
+
+    role = role_name or nature_role
+    if not role:
+        raise ValueError("--role or --task-nature is required")
+
+    warnings: List[str] = []
+    tier: Optional[str] = None
+    tier_source: Optional[str] = None
+    if cognitive_tier:
+        tier = cognitive_tier
+        tier_source = "explicit"
+        if nature_tier and nature_tier != cognitive_tier:
+            warnings.append(
+                f"explicit --cognitive-tier {cognitive_tier} overrides task nature '{task_nature}' ({nature_tier})"
+            )
+    elif nature_tier:
+        tier = nature_tier
+        tier_source = "task_nature"
+    else:
+        aliases = models_cfg.get("role_aliases") or {}
+        canonical = aliases.get(role.lower(), role)
+        inferred = (models_cfg.get("role_cognitive_tier") or {}).get(canonical)
+        if inferred:
+            tier = inferred
+            tier_source = "role"
+
+    matrix = models_cfg.get("profile_matrix") or {}
+    if profile_name:
+        profile = profile_name
+        profile_source = "explicit"
+        if tier is not None:
+            matrix_profile = (matrix.get(repo_vis) or {}).get(tier)
+            if matrix_profile and matrix_profile != profile_name:
+                warnings.append(
+                    f"explicit --profile {profile_name} overrides cognitive tier {tier} (matrix -> {matrix_profile})"
+                )
+    elif tier is not None:
+        matrix_profile = (matrix.get(repo_vis) or {}).get(tier)
+        if not matrix_profile:
+            raise ValueError(f"profile_matrix has no entry for repo={repo_vis} tier={tier}")
+        profile = matrix_profile
+        profile_source = "matrix"
+    else:
+        profile = resolve_profile_name(models_cfg, None, repo_vis)
+        profile_source = "repo_default"
+
+    return {
+        "profile": profile,
+        "profile_source": profile_source,
+        "role": role,
+        "cognitive_tier": tier,
+        "cognitive_tier_source": tier_source,
+        "task_nature": task_nature,
+        "warnings": warnings,
+    }
+
+
 def resolve_candidates(
     models_cfg: Dict[str, Any],
     plan_states: Dict[str, Dict[str, Any]],
@@ -652,6 +735,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--compute", action="store_true", help="Probe compute & auth readiness only")
     ap.add_argument("--profile", help="Profile from policy/models.yaml (e.g. pro, lite)")
     ap.add_argument("--role", help="Routing role (e.g. Master, Conductor, 编码、测试、脚本)")
+    ap.add_argument("--cognitive-tier", choices=("brain", "hands"), default=None, help="Cognitive tier axis: brain (frontier 0->1 thinking) or hands (spec-driven execution)")
+    ap.add_argument("--task-nature", default=None, help="Task nature from policy task_natures (e.g. research, design, implement, gathering); implies cognitive tier and default role")
     ap.add_argument("--repo", choices=("public", "private"), default="public")
     ap.add_argument("--threshold", type=int, default=None, help="Quota exhaustion threshold percent (default from policy)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -668,7 +753,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if args.compute and not args.all and not args.role:
+    if args.compute and not args.all and not args.role and not args.task_nature:
         compute = probe_compute_and_auth(compute_cfg)
         if args.as_json:
             print(json.dumps({"compute": compute}, ensure_ascii=False, indent=2))
@@ -682,6 +767,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    if args.cognitive_tier and not (args.role or args.task_nature):
+        print("error: --cognitive-tier requires --role or --task-nature", file=sys.stderr)
+        return 2
+
     orca = resolve_orca()
     inst_data, inst_err = run_orca_json(orca, "agent", "installed")
     acct_data, acct_err = run_orca_json(orca, "account", "list")
@@ -691,14 +780,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     plan_states = evaluate_plans(models_cfg, installed, accounts_map, active_cooldowns, threshold=args.threshold)
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
-    if args.role:
-        effective_profile = resolve_profile_name(models_cfg, args.profile, args.repo)
+    if args.role or args.task_nature:
         try:
+            ctx = resolve_routing_context(
+                models_cfg,
+                profile_name=args.profile,
+                role_name=args.role,
+                task_nature=args.task_nature,
+                cognitive_tier=args.cognitive_tier,
+                repo_vis=args.repo,
+            )
             candidates, skipped = resolve_candidates(
                 models_cfg,
                 plan_states,
-                effective_profile,
-                args.role,
+                ctx["profile"],
+                ctx["role"],
                 args.repo,
                 active_cooldowns=active_cooldowns,
                 threshold=args.threshold,
@@ -708,18 +804,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
 
         payload = {
-            "profile": effective_profile,
-            "role": args.role,
+            "profile": ctx["profile"],
+            "role": ctx["role"],
             "repo": args.repo,
             "candidates": candidates,
             "skipped": skipped,
             "active_cooldowns": list(active_cooldowns.values()),
             "probe_warnings": probe_warnings,
+            "cognitive_tier": ctx["cognitive_tier"],
+            "cognitive_tier_source": ctx["cognitive_tier_source"],
+            "task_nature": ctx["task_nature"],
+            "profile_source": ctx["profile_source"],
+            "routing_warnings": ctx["warnings"],
         }
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            print(f"profile={payload['profile']} role={args.role} repo={args.repo}")
+            header = f"profile={payload['profile']} role={payload['role']} repo={args.repo}"
+            if ctx["cognitive_tier"] is not None:
+                header += f" cognitive_tier={ctx['cognitive_tier']}({ctx['cognitive_tier_source']})"
+                if ctx["task_nature"]:
+                    header += f" task_nature={ctx['task_nature']}"
+            print(header)
             if candidates:
                 for i, c in enumerate(candidates, 1):
                     b = f" bucket={c['bucket']}" if c.get("bucket") else ""
@@ -729,6 +835,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("  NO AVAILABLE CANDIDATES")
             for s in skipped:
                 print(f"  skip: {s['entry']} ({s['reason']})")
+            for w in ctx["warnings"]:
+                print(f"  note: {w}")
             for w in probe_warnings:
                 print(f"  warn: {w}")
         return 0 if candidates else 1
@@ -739,6 +847,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "installed_agents": sorted(installed) if installed is not None else None,
         "plans": plan_states,
         "profiles": list((models_cfg.get("profiles") or {}).keys()),
+        "profile_matrix": models_cfg.get("profile_matrix") or {},
         "active_cooldowns": list(active_cooldowns.values()),
         "compute": compute,
         "probe_warnings": probe_warnings,
