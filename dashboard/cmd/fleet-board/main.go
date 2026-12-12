@@ -25,6 +25,15 @@ func env(key, fallback string) string {
 	return fallback
 }
 
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "true", "1":
+		return true
+	default:
+		return false
+	}
+}
+
 func main() {
 	cfg := server.Config{
 		Addr:           env("FLEET_ADDR", ":8080"),
@@ -34,6 +43,9 @@ func main() {
 		SiteTitle:      env("FLEET_SITE_TITLE", "Fleet Board"),
 		GrafanaURL:     strings.TrimSpace(os.Getenv("FLEET_GRAFANA_URL")),
 		Version:        version,
+		UIToken:        strings.TrimSpace(os.Getenv("FLEET_UI_TOKEN")),
+		UIAuthRequired: envBool("FLEET_UI_AUTH_REQUIRED"),
+		SessionTTLDays: server.ParseSessionTTLDays(os.Getenv("FLEET_SESSION_TTL_DAYS")),
 	}
 
 	st, err := store.New(cfg.DataDir)
@@ -60,6 +72,14 @@ func main() {
 		log.Printf("fleet-board %s listening on %s (data=%s)", version, cfg.Addr, cfg.DataDir)
 		if cfg.IngestToken == "" {
 			log.Printf("fleet-board: FLEET_INGEST_TOKEN is unset; ingest routes fail closed with 503")
+		}
+		switch {
+		case cfg.UIToken != "":
+			log.Printf("fleet-board: UI token auth enabled; sessions last %d day(s)", cfg.SessionTTLDays)
+		case cfg.UIAuthRequired:
+			log.Printf("fleet-board: FLEET_UI_AUTH_REQUIRED=true but FLEET_UI_TOKEN is unset; UI fails closed with 503")
+		default:
+			log.Printf("fleet-board: FLEET_UI_TOKEN is unset; UI auth disabled (local dev)")
 		}
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

@@ -132,6 +132,8 @@ type requestOptions struct {
 	authHeader  string
 	contentType string
 	body        []byte
+	cookie      *http.Cookie
+	headers     map[string]string
 }
 
 func do(srv *Server, method, path string, opts requestOptions) *httptest.ResponseRecorder {
@@ -147,11 +149,17 @@ func do(srv *Server, method, path string, opts requestOptions) *httptest.Respons
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	for key, value := range opts.headers {
+		req.Header.Set(key, value)
+	}
 	if opts.token != "" {
 		req.Header.Set("Authorization", "Bearer "+opts.token)
 	}
 	if opts.authHeader != "" {
 		req.Header.Set("Authorization", opts.authHeader)
+	}
+	if opts.cookie != nil {
+		req.AddCookie(opts.cookie)
 	}
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
@@ -584,5 +592,264 @@ func TestConfigAndStatus(t *testing.T) {
 	status := decode[map[string]any](t, statusRR)
 	if status["status"] != "ok" || status["offline_host_count"] != float64(1) || status["online_host_count"] != float64(1) {
 		t.Errorf("status = %v", status)
+	}
+}
+
+func newUIServer(t *testing.T, ingestToken, uiToken string, required bool) *Server {
+	t.Helper()
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	srv, err := New(Config{
+		Addr:           ":0",
+		DataDir:        st.Dir(),
+		IngestToken:    ingestToken,
+		OfflineSeconds: 600,
+		SiteTitle:      "Test Fleet",
+		Version:        "test-version",
+		UIToken:        uiToken,
+		UIAuthRequired: required,
+	}, st)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	return srv
+}
+
+func responseCookie(t *testing.T, rr *httptest.ResponseRecorder, name string) *http.Cookie {
+	t.Helper()
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("cookie %q missing from Set-Cookie %v", name, rr.Header().Values("Set-Cookie"))
+	return nil
+}
+
+func assertNoBasicChallenge(t *testing.T, rr *httptest.ResponseRecorder, label string) {
+	t.Helper()
+	if got := rr.Header().Get("WWW-Authenticate"); got != "" {
+		t.Errorf("%s must not send WWW-Authenticate, got %q", label, got)
+	}
+}
+
+func loginJSON(srv *Server, token string, opts requestOptions) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(map[string]string{"token": token})
+	opts.contentType = "application/json"
+	opts.body = body
+	return do(srv, http.MethodPost, "/auth/login", opts)
+}
+
+func TestUIAuthRequiredWithoutTokenFailsClosed(t *testing.T) {
+	srv := newUIServer(t, "ingest-secret", "", true)
+
+	for _, path := range []string{"/", "/login", "/styles.css", "/api/board", "/api/config", "/api/status", "/api/radar/latest"} {
+		rr := doJSON(t, srv, http.MethodGet, path, "", nil)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s = %d, want 503", path, rr.Code)
+		}
+	}
+
+	if rr := doJSON(t, srv, http.MethodGet, "/healthz", "", nil); rr.Code != http.StatusOK {
+		t.Fatalf("healthz = %d, want 200", rr.Code)
+	}
+	if rr := doJSON(t, srv, http.MethodGet, "/readyz", "", nil); rr.Code != http.StatusOK {
+		t.Fatalf("readyz = %d, want 200", rr.Code)
+	}
+
+	payload := hostPayload("workstation-a", time.Now().UTC().Format(time.RFC3339), sampleItem("a", 1, "planned", false))
+	if rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "ingest-secret", payload); rr.Code != http.StatusOK {
+		t.Fatalf("ingest with separate token = %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestUILoginFlow(t *testing.T) {
+	srv := newUIServer(t, "ingest-secret", "ui-secret", false)
+
+	rr := doJSON(t, srv, http.MethodGet, "/", "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("unauthenticated / = %d, want 200 login page", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("login page content type = %q", ct)
+	}
+	loginHTML := rr.Body.String()
+	if !strings.Contains(loginHTML, "Access Token") || !strings.Contains(loginHTML, `autocomplete="current-password"`) {
+		t.Errorf("login page missing token field: %s", loginHTML)
+	}
+	if strings.Contains(loginHTML, "Tasks Board") {
+		t.Error("unauthenticated / leaked the SPA shell")
+	}
+	assertNoBasicChallenge(t, rr, "unauthenticated /")
+
+	rr = doJSON(t, srv, http.MethodGet, "/login", "", nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Sign in") {
+		t.Fatalf("GET /login = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	for _, path := range []string{"/api/board", "/api/config", "/api/status", "/api/radar/latest", "/api/radar/weeks"} {
+		rr = doJSON(t, srv, http.MethodGet, path, "", nil)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s = %d, want 401", path, rr.Code)
+		}
+		assertNoBasicChallenge(t, rr, "GET "+path)
+		body := decode[errorBody](t, rr)
+		if body.Error.Code != "unauthorized" || body.Error.Message != "sign in required" {
+			t.Errorf("GET %s error = %+v", path, body.Error)
+		}
+	}
+
+	rr = do(srv, http.MethodPost, "/auth/login", requestOptions{
+		contentType: "application/json",
+		body:        []byte(`{"token":"wrong"}`),
+	})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token = %d, want 401", rr.Code)
+	}
+	assertNoBasicChallenge(t, rr, "wrong token")
+
+	rr = loginJSON(srv, "ui-secret", requestOptions{})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login = %d: %s", rr.Code, rr.Body.String())
+	}
+	if body := decode[map[string]any](t, rr); body["ok"] != true {
+		t.Errorf("login body = %v", body)
+	}
+	cookie := responseCookie(t, rr, "fleet_session")
+	if !cookie.HttpOnly || cookie.Path != "/" || cookie.SameSite != http.SameSiteLaxMode {
+		t.Errorf("session cookie = %+v", cookie)
+	}
+	if cookie.Secure {
+		t.Error("session cookie must not be Secure over plain http")
+	}
+	if cookie.MaxAge != 30*24*60*60 {
+		t.Errorf("session cookie MaxAge = %d, want 2592000", cookie.MaxAge)
+	}
+
+	rr = do(srv, http.MethodGet, "/", requestOptions{cookie: cookie})
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Tasks Board") {
+		t.Fatalf("authenticated / = %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr = do(srv, http.MethodGet, "/api/board", requestOptions{cookie: cookie}); rr.Code != http.StatusOK {
+		t.Fatalf("authenticated /api/board = %d: %s", rr.Code, rr.Body.String())
+	}
+	cfgRR := do(srv, http.MethodGet, "/api/config", requestOptions{cookie: cookie})
+	if cfgRR.Code != http.StatusOK {
+		t.Fatalf("authenticated /api/config = %d", cfgRR.Code)
+	}
+	if cfg := decode[configResponse](t, cfgRR); !cfg.UIAuthEnabled {
+		t.Errorf("config ui_auth_enabled = false, want true")
+	}
+
+	radar := radarPayload("2026-W50")
+	if rr = doJSON(t, srv, http.MethodPost, "/api/ingest/radar/2026-W50", "ingest-secret", radar); rr.Code != http.StatusOK {
+		t.Fatalf("radar ingest = %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr = do(srv, http.MethodGet, "/api/radar/latest", requestOptions{cookie: cookie}); rr.Code != http.StatusOK {
+		t.Fatalf("authenticated /api/radar/latest = %d", rr.Code)
+	}
+
+	formRR := do(srv, http.MethodPost, "/auth/login", requestOptions{
+		contentType: "application/x-www-form-urlencoded",
+		body:        []byte("token=ui-secret"),
+	})
+	if formRR.Code != http.StatusSeeOther || formRR.Header().Get("Location") != "/" {
+		t.Fatalf("form login = %d location %q", formRR.Code, formRR.Header().Get("Location"))
+	}
+	if responseCookie(t, formRR, "fleet_session").Value == "" {
+		t.Error("form login did not set a session cookie")
+	}
+
+	logoutRR := do(srv, http.MethodPost, "/auth/logout", requestOptions{cookie: cookie})
+	if logoutRR.Code != http.StatusOK {
+		t.Fatalf("logout = %d", logoutRR.Code)
+	}
+	if body := decode[map[string]any](t, logoutRR); body["ok"] != true {
+		t.Errorf("logout body = %v", body)
+	}
+	setCookie := logoutRR.Header().Get("Set-Cookie")
+	if !strings.Contains(setCookie, "fleet_session=;") || !strings.Contains(setCookie, "Max-Age=-1") {
+		t.Errorf("logout Set-Cookie = %q, want an expiring fleet_session", setCookie)
+	}
+}
+
+func TestUISessionCookieSecureBehindForwardedHTTPS(t *testing.T) {
+	srv := newUIServer(t, "", "ui-secret", false)
+	rr := loginJSON(srv, "ui-secret", requestOptions{headers: map[string]string{"X-Forwarded-Proto": "https"}})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login = %d: %s", rr.Code, rr.Body.String())
+	}
+	cookie := responseCookie(t, rr, "fleet_session")
+	if !cookie.Secure {
+		t.Error("session cookie must be Secure when X-Forwarded-Proto is https")
+	}
+}
+
+func TestUILoginRateLimit(t *testing.T) {
+	srv := newUIServer(t, "", "ui-secret", false)
+	for i := 0; i < 10; i++ {
+		rr := loginJSON(srv, "wrong", requestOptions{})
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d = %d, want 401", i+1, rr.Code)
+		}
+	}
+	rr := loginJSON(srv, "ui-secret", requestOptions{})
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th attempt = %d, want 429 even with a valid token", rr.Code)
+	}
+	assertNoBasicChallenge(t, rr, "rate limited login")
+}
+
+func TestUISessionRotationAndTamperingInvalidateCookies(t *testing.T) {
+	first := newUIServer(t, "", "ui-token-one", false)
+	rr := loginJSON(first, "ui-token-one", requestOptions{})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login = %d", rr.Code)
+	}
+	cookie := responseCookie(t, rr, "fleet_session")
+
+	rotated := newUIServer(t, "", "ui-token-two", false)
+	if rr = do(rotated, http.MethodGet, "/api/board", requestOptions{cookie: cookie}); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("rotated token board = %d, want 401", rr.Code)
+	}
+	rr = do(rotated, http.MethodGet, "/", requestOptions{cookie: cookie})
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Access Token") {
+		t.Fatalf("rotated token / = %d, want login page", rr.Code)
+	}
+
+	tampered := *cookie
+	tampered.Value = "v1.9999999999." + strings.Repeat("0", 64)
+	if rr = do(first, http.MethodGet, "/api/board", requestOptions{cookie: &tampered}); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered cookie = %d, want 401", rr.Code)
+	}
+}
+
+func TestUIIngestIgnoresUITokenAndSession(t *testing.T) {
+	srv := newUIServer(t, "ingest-secret", "ui-secret", false)
+	payload := hostPayload("workstation-a", time.Now().UTC().Format(time.RFC3339), sampleItem("a", 1, "planned", false))
+
+	rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "ui-secret", payload)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("ingest with UI token = %d, want 401", rr.Code)
+	}
+
+	loginRR := loginJSON(srv, "ui-secret", requestOptions{})
+	if loginRR.Code != http.StatusOK {
+		t.Fatalf("login = %d", loginRR.Code)
+	}
+	cookie := responseCookie(t, loginRR, "fleet_session")
+	rr = do(srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", requestOptions{
+		cookie: cookie,
+		body:   mustJSON(t, payload),
+	})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("ingest with session cookie = %d, want 401", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "ingest-secret", payload)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ingest with ingest token = %d: %s", rr.Code, rr.Body.String())
 	}
 }

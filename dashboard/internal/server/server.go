@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"mime"
 	"net/http"
@@ -34,15 +35,26 @@ type Config struct {
 	SiteTitle      string
 	GrafanaURL     string
 	Version        string
+
+	// UIToken is the read-only UI access token (FLEET_UI_TOKEN). When set, all
+	// UI and read routes require a signed session cookie.
+	UIToken string
+	// UIAuthRequired fails the UI closed with 503 when UIToken is empty.
+	UIAuthRequired bool
+	// SessionTTLDays is the session cookie lifetime; defaults to 30 days.
+	SessionTTLDays int
 }
 
 // Server is the root http.Handler.
 type Server struct {
-	cfg   Config
-	store *store.Store
-	index []byte
-	css   []byte
-	js    []byte
+	cfg        Config
+	store      *store.Store
+	index      []byte
+	css        []byte
+	js         []byte
+	login      *template.Template
+	sessionKey []byte
+	limiter    *loginLimiter
 }
 
 // New loads the embedded assets and returns a ready handler.
@@ -59,7 +71,27 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read embedded js: %w", err)
 	}
-	return &Server{cfg: cfg, store: st, index: index, css: css, js: js}, nil
+	loginRaw, err := webui.WebFS.ReadFile("web/login.html")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded login page: %w", err)
+	}
+	login, err := template.New("login").Parse(string(loginRaw))
+	if err != nil {
+		return nil, fmt.Errorf("parse login template: %w", err)
+	}
+	s := &Server{
+		cfg:     cfg,
+		store:   st,
+		index:   index,
+		css:     css,
+		js:      js,
+		login:   login,
+		limiter: newLoginLimiter(),
+	}
+	if cfg.UIToken != "" {
+		s.sessionKey = deriveSessionKey(cfg.UIToken)
+	}
+	return s, nil
 }
 
 // OfflineThreshold is the configured heartbeat cutoff.
@@ -75,11 +107,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
 	path := r.URL.Path
 
+	if s.uiAuthMisconfigured() && !uiAuthMisconfigExempt(path) {
+		writeError(w, http.StatusServiceUnavailable, "ui_auth_misconfigured",
+			"FLEET_UI_TOKEN is required when FLEET_UI_AUTH_REQUIRED=true")
+		return
+	}
+	if !s.gateUI(w, r) {
+		return
+	}
+
 	switch {
 	case path == "/healthz":
 		s.handleHealthz(w, r)
 	case path == "/readyz":
 		s.handleReadyz(w, r)
+	case path == "/login":
+		s.handleLoginPage(w, r)
+	case path == "/auth/login":
+		s.handleLogin(w, r)
+	case path == "/auth/logout":
+		s.handleLogout(w, r)
 	case path == "/styles.css":
 		if !allow(w, r, http.MethodGet, http.MethodHead) {
 			return
@@ -124,8 +171,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
 	h.Set("Content-Security-Policy",
-		"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "+
-			"connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		"default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'")
 }
 
 func allow(w http.ResponseWriter, r *http.Request, methods ...string) bool {
@@ -201,6 +247,7 @@ type configResponse struct {
 	OnlineHostCount         int    `json:"online_host_count"`
 	LatestRadarWeek         string `json:"latest_radar_week"`
 	OfflineThresholdSeconds int    `json:"offline_threshold_seconds"`
+	UIAuthEnabled           bool   `json:"ui_auth_enabled"`
 }
 
 func (s *Server) configSnapshot(w http.ResponseWriter) (configResponse, bool) {
@@ -227,6 +274,7 @@ func (s *Server) configSnapshot(w http.ResponseWriter) (configResponse, bool) {
 		OnlineHostCount:         online,
 		LatestRadarWeek:         latest,
 		OfflineThresholdSeconds: int(s.OfflineThreshold() / time.Second),
+		UIAuthEnabled:           s.uiAuthEnabled(),
 	}, true
 }
 
@@ -483,6 +531,15 @@ func ParseOfflineSeconds(raw string) int {
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || v <= 0 || v > 86400 {
 		return 600
+	}
+	return v
+}
+
+// ParseSessionTTLDays converts the env string, falling back to 30 days.
+func ParseSessionTTLDays(raw string) int {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v <= 0 {
+		return defaultTTLDays
 	}
 	return v
 }

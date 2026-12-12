@@ -5,5 +5,5 @@ import "embed"
 
 // WebFS holds the static UI shipped inside the binary.
 //
-//go:embed web/index.html web/styles.css web/app.js
+//go:embed web/index.html web/login.html web/styles.css web/app.js
 var WebFS embed.FS
