@@ -15,6 +15,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GENERIC_USERS = {
     "root", "runner", "ubuntu", "admin", "user", "username",
     "nobody", "vscode", "codespace", "actions", "build", "ci",
+    # "orca" is the product/runtime account name used by the Orca agent host,
+    # not a personal identifier; the product name appears throughout this repo.
+    "orca",
 }
 GENERIC_HOSTS = {
     "localhost", "runner", "ubuntu", "docker", "build", "codespace", "host",
@@ -102,7 +105,9 @@ class PrivacyHygieneTests(unittest.TestCase):
         self.assertIn("abs_home_path", scan_text(f"path={sample_home}", patterns))
         self.assertIn("tailscale_cgnat_ip", scan_text(f"host={sample_ip}", patterns))
         self.assertIn("personal_email", scan_text(f"contact {sample_email}", patterns))
-        self.assertIn("custom_forbidden_0", scan_text("project=sentinel-private-token", patterns))
+        self.assertTrue(
+            any(label.startswith("custom_forbidden_") for label in scan_text("project=sentinel-private-token", patterns))
+        )
         self.assertEqual(scan_text("contact user@example.com path=/home/user/demo ip=127.0.0.1", patterns), [])
 
 

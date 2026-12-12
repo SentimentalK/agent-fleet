@@ -9,6 +9,17 @@ environments:
       - k3s-control
       - k3s-worker-1
 
+board:
+  # URL of the fleet board instance (never put the ingest token here).
+  url: "https://fleet.example.com"
+  host_id: "workstation-a"
+  host_label: "Workstation A"
+  bot_name: "Chief Of Staff"
+  project_rules:
+    example-project:
+      - "example keyword"
+  exclude_title_regex: ""
+
 telemetry:
   vm_url: "http://192.0.2.10:30428"
   health_path: "/health"
