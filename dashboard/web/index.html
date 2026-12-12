@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Fleet Board</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◈</span>
+        <h1 id="site-title">Fleet Board</h1>
+      </div>
+      <nav class="tabs" aria-label="Views">
+        <button type="button" class="tab is-active" data-tab="board" aria-current="page">Tasks Board</button>
+        <button type="button" class="tab" data-tab="radar">Model Radar</button>
+      </nav>
+      <div class="topbar-meta">
+        <span id="host-summary" class="host-summary">Loading…</span>
+        <a id="grafana-link" class="button ghost" hidden target="_blank" rel="noopener noreferrer">Grafana ↗</a>
+        <button id="refresh" type="button" class="button ghost" title="Refresh now">↻ Refresh</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="view-board" class="view" aria-labelledby="board-heading">
+        <h2 id="board-heading" class="sr-only">Multi-host Orca items board</h2>
+        <div id="host-strip" class="host-strip" role="group" aria-label="Host filter"></div>
+        <div class="filter-bar">
+          <label class="search">
+            <span class="sr-only">Search cards</span>
+            <input id="search" type="search" placeholder="Search #id, host, title, done-means, links…" autocomplete="off" />
+          </label>
+          <div id="project-filters" class="chip-row" role="group" aria-label="Project filter"></div>
+          <label class="toggle">
+            <input id="show-canceled" type="checkbox" />
+            Show canceled (<span id="canceled-count">0</span>)
+          </label>
+        </div>
+        <div id="mobile-status" class="mobile-status" role="tablist" aria-label="Status columns"></div>
+        <div id="board-columns" class="board-columns"></div>
+        <div id="board-empty" class="empty-state" hidden>No cards match the current filters.</div>
+      </section>
+
+      <section id="view-radar" class="view" hidden aria-labelledby="radar-heading">
+        <h2 id="radar-heading" class="sr-only">Weekly model market radar</h2>
+        <div class="radar-toolbar">
+          <label>Week <select id="radar-week"></select></label>
+          <span id="radar-generated" class="muted"></span>
+          <span id="radar-fx" class="muted"></span>
+          <span id="radar-verified" class="badge" hidden>✓ Brain verified</span>
+        </div>
+        <div id="radar-decision"></div>
+        <div class="radar-models">
+          <div class="filter-bar">
+            <div id="radar-tiers" class="chip-row" role="group" aria-label="Tier filter"></div>
+            <label>
+              Privacy
+              <select id="radar-privacy">
+                <option value="all">All</option>
+                <option value="all_repos">All repos</option>
+                <option value="public_only">Public only</option>
+                <option value="local_offline">Local offline</option>
+              </select>
+            </label>
+            <label class="search">
+              <span class="sr-only">Search models</span>
+              <input id="radar-search" type="search" placeholder="Filter models…" autocomplete="off" />
+            </label>
+          </div>
+          <div id="radar-table-wrap" class="table-wrap"></div>
+          <h3>Notable changes this week</h3>
+          <ul id="radar-changes" class="changes"></ul>
+          <div id="radar-sources" class="sources"></div>
+        </div>
+      </section>
+    </main>
+
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+    <aside id="drawer" class="drawer" hidden aria-modal="true" role="dialog" aria-labelledby="drawer-title"></aside>
+    <div id="toast" class="toast" hidden role="status"></div>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>

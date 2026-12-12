@@ -1,0 +1,588 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"fleet-board/internal/model"
+	"fleet-board/internal/store"
+)
+
+func testServer(t *testing.T, token string) (*Server, *store.Store, time.Time) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	st.SetClock(func() time.Time { return now })
+	srv, err := New(Config{
+		Addr:           ":0",
+		DataDir:        st.Dir(),
+		IngestToken:    token,
+		OfflineSeconds: 600,
+		SiteTitle:      "Test Fleet",
+		GrafanaURL:     "https://grafana.example.com/d/fleet",
+		Version:        "test-version",
+	}, st)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	return srv, st, now
+}
+
+func ago(now time.Time, seconds int) string {
+	return now.Add(-time.Duration(seconds) * time.Second).UTC().Format(time.RFC3339)
+}
+
+func sampleItem(uid string, number int, status string, working bool) model.Item {
+	started := "2026-12-12T20:10:57Z"
+	activity := model.LiveActivity{ActiveWorkers: []model.LiveWorker{}}
+	if working {
+		activity.IsWorking = true
+		activity.ActiveCount = 1
+		activity.ActiveWorkers = []model.LiveWorker{{
+			DispatchID: "ctx_" + uid,
+			Agent:      "test/worker",
+			Host:       "test",
+			StartedAt:  &started,
+		}}
+	}
+	return model.Item{
+		UID:            uid,
+		Number:         number,
+		Title:          "item " + uid,
+		Description:    "description",
+		DoneMeans:      "done means",
+		Status:         status,
+		Projects:       []string{"general"},
+		LiveActivity:   activity,
+		Links:          []model.Link{},
+		RecentComments: []model.Comment{},
+		Version:        1,
+		CreatedAt:      &started,
+		UpdatedAt:      &started,
+		LastActivityAt: &started,
+	}
+}
+
+func hostPayload(hostID, syncedAt string, items ...model.Item) *model.HostSnapshot {
+	return &model.HostSnapshot{
+		SchemaVersion:       model.SchemaVersion,
+		HostID:              hostID,
+		HostLabel:           hostID,
+		BotName:             "test bot",
+		SyncedAtUTC:         syncedAt,
+		SyncIntervalSeconds: 180,
+		WorkerProbeOK:       true,
+		ActiveWorkersTotal:  0,
+		Items:               items,
+	}
+}
+
+func radarPayload(week string) *model.Radar {
+	score := 78.5
+	return &model.Radar{
+		SchemaVersion:  model.SchemaVersion,
+		Week:           week,
+		GeneratedAt:    "2026-12-13T15:05:00Z",
+		FXRateUSDToCAD: 1.42,
+		FXSource:       "reference",
+		FXDate:         "2026-12-12",
+		ActiveStack: model.ActiveStack{
+			Brain:           model.StackRole{Plan: "brain-plan", Models: []string{"model-a"}, MonthlyUSD: 20, MonthlyCAD: 28.4},
+			Hands:           model.StackRole{Plan: "hands-plan", Models: []string{"model-b"}, MonthlyUSD: 10, MonthlyCAD: 14.2},
+			Local:           model.LocalStack{HardwareProfile: "test hardware", UpgradeTarget: "test upgrade"},
+			TotalMonthlyUSD: 30,
+			TotalMonthlyCAD: 42.6,
+		},
+		Decision: model.Decision{
+			Action:          "keep",
+			BadgeLabel:      "Keep Current Stack",
+			Headline:        "Keep the current stack",
+			Rationale:       []string{"cheapest"},
+			Confidence:      "high",
+			VerifiedByBrain: true,
+		},
+		Models: []model.RadarModel{{
+			ID:           "provider/model-a",
+			Name:         "Model A",
+			Provider:     "Provider",
+			Tier:         "frontier_brain",
+			Status:       "active",
+			PrivacyScope: "all_repos",
+			Pricing:      model.Pricing{BillingType: "subscription", SubscriptionUSDMonthly: floatPtr(20)},
+			Capabilities: model.Capabilities{CodingScore: &score, BenchmarkName: "bench"},
+		}},
+		NotableChanges: []model.NotableChange{},
+		Sources:        []model.Source{{Name: "Pricing", URL: "https://example.com/pricing", CheckedAt: "2026-12-12"}},
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+type requestOptions struct {
+	token       string
+	authHeader  string
+	contentType string
+	body        []byte
+}
+
+func do(srv *Server, method, path string, opts requestOptions) *httptest.ResponseRecorder {
+	var body io.Reader
+	if opts.body != nil {
+		body = bytes.NewReader(opts.body)
+	}
+	req := httptest.NewRequest(method, path, body)
+	contentType := opts.contentType
+	if contentType == "" && opts.body != nil {
+		contentType = "application/json"
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if opts.token != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.token)
+	}
+	if opts.authHeader != "" {
+		req.Header.Set("Authorization", opts.authHeader)
+	}
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	return rr
+}
+
+func doJSON(t *testing.T, srv *Server, method, path, token string, payload any) *httptest.ResponseRecorder {
+	t.Helper()
+	var body []byte
+	if payload != nil {
+		var err error
+		body, err = json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+	}
+	return do(srv, method, path, requestOptions{token: token, body: body})
+}
+
+func decode[T any](t *testing.T, rr *httptest.ResponseRecorder) T {
+	t.Helper()
+	var out T
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", rr.Body.String(), err)
+	}
+	return out
+}
+
+func TestProbesAndAssets(t *testing.T) {
+	srv, _, _ := testServer(t, "secret")
+
+	health := doJSON(t, srv, http.MethodGet, "/healthz", "", nil)
+	if health.Code != http.StatusOK {
+		t.Fatalf("healthz = %d", health.Code)
+	}
+	if got := health.Header().Get("X-Robots-Tag"); got != "noindex, nofollow" {
+		t.Errorf("X-Robots-Tag = %q", got)
+	}
+	if got := health.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q", got)
+	}
+	if got := health.Header().Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'self'") {
+		t.Errorf("CSP = %q", got)
+	}
+	if body := decode[map[string]any](t, health); body["status"] != "ok" || body["version"] != "test-version" {
+		t.Errorf("healthz body = %v", body)
+	}
+
+	ready := doJSON(t, srv, http.MethodGet, "/readyz", "", nil)
+	if ready.Code != http.StatusOK {
+		t.Fatalf("readyz = %d: %s", ready.Code, ready.Body.String())
+	}
+	if body := decode[map[string]any](t, ready); body["data_dir_writable"] != true {
+		t.Errorf("readyz body = %v", body)
+	}
+
+	index := doJSON(t, srv, http.MethodGet, "/", "", nil)
+	if index.Code != http.StatusOK || !strings.Contains(index.Body.String(), "Tasks Board") || !strings.Contains(index.Body.String(), "Model Radar") {
+		t.Fatalf("index = %d: %s", index.Code, index.Body.String())
+	}
+	if ct := index.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("index content type = %q", ct)
+	}
+	css := doJSON(t, srv, http.MethodGet, "/styles.css", "", nil)
+	if css.Code != http.StatusOK || !strings.Contains(css.Body.String(), "--bg") {
+		t.Fatalf("styles.css = %d", css.Code)
+	}
+	js := doJSON(t, srv, http.MethodGet, "/app.js", "", nil)
+	if js.Code != http.StatusOK || !strings.Contains(js.Body.String(), "renderBoard") {
+		t.Fatalf("app.js = %d", js.Code)
+	}
+	if strings.Contains(js.Body.String(), "innerHTML") {
+		t.Error("app.js must not use innerHTML")
+	}
+
+	missing := doJSON(t, srv, http.MethodGet, "/does-not-exist", "", nil)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing asset = %d, want 404", missing.Code)
+	}
+	method := doJSON(t, srv, http.MethodPost, "/api/board", "", nil)
+	if method.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/board = %d, want 405", method.Code)
+	}
+}
+
+func TestBearerFailClosedAndAuth(t *testing.T) {
+	payload := hostPayload("workstation-a", time.Now().UTC().Format(time.RFC3339), sampleItem("a", 1, "planned", false))
+
+	disabled, _, _ := testServer(t, "")
+	rr := doJSON(t, disabled, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "anything", payload)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured token = %d, want 503", rr.Code)
+	}
+
+	srv, _, _ := testServer(t, "secret")
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "", payload)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token = %d, want 401", rr.Code)
+	}
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "wrong", payload)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token = %d, want 401", rr.Code)
+	}
+	rr = do(srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", requestOptions{
+		authHeader:  "Basic abc",
+		contentType: "application/json",
+		body:        mustJSON(t, payload),
+	})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("basic auth on ingest = %d, want 401", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret", payload)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("valid push = %d: %s", rr.Code, rr.Body.String())
+	}
+	body := decode[map[string]any](t, rr)
+	if body["ok"] != true || body["host_id"] != "workstation-a" || body["item_count"] != float64(1) {
+		t.Errorf("push body = %v", body)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return data
+}
+
+func TestIngestValidationAndLimits(t *testing.T) {
+	srv, _, now := testServer(t, "secret")
+	valid := hostPayload("workstation-a", now.Format(time.RFC3339), sampleItem("a", 1, "planned", false))
+
+	mismatch := hostPayload("other-host", now.Format(time.RFC3339), sampleItem("b", 1, "planned", false))
+	rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret", mismatch)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("host mismatch = %d, want 400", rr.Code)
+	}
+
+	badSchema := hostPayload("workstation-a", now.Format(time.RFC3339), sampleItem("a", 1, "planned", false))
+	badSchema.SchemaVersion = 2
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret", badSchema)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad schema = %d, want 400", rr.Code)
+	}
+
+	badStatus := hostPayload("workstation-a", now.Format(time.RFC3339), sampleItem("a", 1, "PLANNED", false))
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret", badStatus)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad status = %d, want 400", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/Workstation-A/items", "secret", valid)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("uppercase host id = %d, want 400", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/../evil/items", "secret", valid)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("host traversal = %d, want 400", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/radar/../../etc", "secret", radarPayload("2026-W50"))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("radar traversal = %d, want 400", rr.Code)
+	}
+
+	rr = do(srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", requestOptions{
+		token:       "secret",
+		contentType: "text/plain",
+		body:        mustJSON(t, valid),
+	})
+	if rr.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("wrong content type = %d, want 415", rr.Code)
+	}
+
+	rr = do(srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", requestOptions{
+		token: "secret",
+		body:  []byte("{not json"),
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid json = %d, want 400", rr.Code)
+	}
+
+	oversized := []byte(`{"schema_version":1,"host_id":"workstation-a","padding":"` + strings.Repeat("x", maxHostBodyBytes) + `"}`)
+	rr = do(srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", requestOptions{token: "secret", body: oversized})
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body = %d, want 413", rr.Code)
+	}
+
+	rr = do(srv, http.MethodPut, "/api/ingest/hosts/workstation-a/items", requestOptions{token: "secret", body: mustJSON(t, valid)})
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT ingest = %d, want 405", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodDelete, "/api/ingest/hosts/workstation-a", "secret", nil)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("delete unknown = %d, want 404", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret", valid)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("valid push = %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSON(t, srv, http.MethodDelete, "/api/ingest/hosts/workstation-a", "secret", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("delete = %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSON(t, srv, http.MethodDelete, "/api/ingest/hosts/workstation-a", "secret", nil)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("delete twice = %d, want 404", rr.Code)
+	}
+}
+
+func TestBoardMergesMultiHostAndDowngradesStaleWork(t *testing.T) {
+	srv, _, now := testServer(t, "secret")
+
+	online := hostPayload("workstation-a", ago(now, 60),
+		sampleItem("a1", 10, "in_progress", true),
+		sampleItem("a2", 11, "planned", false),
+	)
+	offline := hostPayload("server-arm64", ago(now, 7200),
+		sampleItem("b1", 10, "in_progress", true),
+	)
+	for _, payload := range []*model.HostSnapshot{online, offline} {
+		rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/"+payload.HostID+"/items", "secret", payload)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("push %s = %d: %s", payload.HostID, rr.Code, rr.Body.String())
+		}
+	}
+
+	rr := doJSON(t, srv, http.MethodGet, "/api/board", "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("board = %d: %s", rr.Code, rr.Body.String())
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+	if got := rr.Header().Get("X-Robots-Tag"); got != "noindex, nofollow" {
+		t.Errorf("X-Robots-Tag = %q", got)
+	}
+	board := decode[model.Board](t, rr)
+	if len(board.Hosts) != 2 || board.Hosts[0].HostID != "workstation-a" || board.Hosts[0].OnlineState != "online" {
+		t.Fatalf("hosts = %+v", board.Hosts)
+	}
+	if board.Hosts[1].HostID != "server-arm64" || board.Hosts[1].OnlineState != "offline" {
+		t.Fatalf("offline host = %+v", board.Hosts[1])
+	}
+	if len(board.Items) != 3 {
+		t.Fatalf("items = %d, want 3", len(board.Items))
+	}
+	states := map[string]string{}
+	numbers := map[string]int{}
+	for _, it := range board.Items {
+		states[it.CardKey] = it.EffectiveActivityState
+		numbers[it.CardKey] = it.Number
+	}
+	if states["workstation-a:a1"] != "working" || states["workstation-a:a2"] != "idle" {
+		t.Errorf("online states = %v", states)
+	}
+	if states["server-arm64:b1"] != "stale_working" {
+		t.Errorf("offline working state = %q, want stale_working", states["server-arm64:b1"])
+	}
+	if numbers["workstation-a:a1"] != 10 || numbers["server-arm64:b1"] != 10 {
+		t.Errorf("colliding numbers must be preserved per host: %v", numbers)
+	}
+	if board.Counts.Total != 3 {
+		t.Errorf("counts = %+v", board.Counts)
+	}
+}
+
+func TestEmptyBoardReturnsArrays(t *testing.T) {
+	srv, _, _ := testServer(t, "secret")
+	rr := doJSON(t, srv, http.MethodGet, "/api/board", "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("board = %d", rr.Code)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if string(raw["hosts"]) != "[]" || string(raw["items"]) != "[]" || string(raw["projects"]) != "[]" {
+		t.Fatalf("empty skeleton = %s", rr.Body.String())
+	}
+}
+
+func TestXSSUrlsRejectedAndTitlesEscaped(t *testing.T) {
+	srv, _, now := testServer(t, "secret")
+
+	badLink := sampleItem("a", 1, "planned", false)
+	badLink.Links = []model.Link{{Kind: "url", Ref: "x", Title: "x", URL: stringPtr("javascript:alert(1)")}}
+	rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret",
+		hostPayload("workstation-a", now.Format(time.RFC3339), badLink))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("javascript URL = %d, want 400", rr.Code)
+	}
+
+	payload := hostPayload("workstation-a", now.Format(time.RFC3339), sampleItem("a", 1, "planned", false))
+	payload.Items[0].Title = `<img src=x onerror=alert(1)>`
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "secret", payload)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("push = %d: %s", rr.Code, rr.Body.String())
+	}
+	board := doJSON(t, srv, http.MethodGet, "/api/board", "", nil)
+	body := board.Body.String()
+	if strings.Contains(body, "<img src=x") {
+		t.Error("board JSON contains a raw script-tag-like title")
+	}
+	if !strings.Contains(body, `\u003cimg`) {
+		t.Errorf("expected JSON-escaped title, got %s", body)
+	}
+}
+
+func stringPtr(v string) *string { return &v }
+
+func TestRadarLifecycle(t *testing.T) {
+	srv, _, _ := testServer(t, "secret")
+	week := "2026-W50"
+
+	rr := doJSON(t, srv, http.MethodPost, "/api/ingest/radar/"+week, "secret", radarPayload(week))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("radar push = %d: %s", rr.Code, rr.Body.String())
+	}
+	if body := decode[map[string]any](t, rr); body["week"] != week || body["model_count"] != float64(1) {
+		t.Errorf("radar push body = %v", body)
+	}
+
+	weeks := doJSON(t, srv, http.MethodGet, "/api/radar/weeks", "", nil)
+	if weeks.Code != http.StatusOK {
+		t.Fatalf("radar weeks = %d", weeks.Code)
+	}
+	payload := decode[struct {
+		Latest string                   `json:"latest"`
+		Weeks  []model.RadarWeekSummary `json:"weeks"`
+	}](t, weeks)
+	if payload.Latest != week || len(payload.Weeks) != 1 || payload.Weeks[0].Week != week {
+		t.Fatalf("weeks = %+v", payload)
+	}
+
+	for _, path := range []string{"/api/radar/latest", "/api/radar/" + week, "/api/radar"} {
+		rr = doJSON(t, srv, http.MethodGet, path, "", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, rr.Code)
+		}
+		radar := decode[model.Radar](t, rr)
+		if radar.Week != week || len(radar.Models) != 1 {
+			t.Errorf("GET %s radar = %+v", path, radar)
+		}
+	}
+
+	rr = doJSON(t, srv, http.MethodGet, "/api/radar/2026-W49", "", nil)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("missing week = %d, want 404", rr.Code)
+	}
+	rr = doJSON(t, srv, http.MethodGet, "/api/radar/../../../etc", "", nil)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("radar read traversal = %d, want 400", rr.Code)
+	}
+
+	mismatch := radarPayload("2026-W49")
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/radar/"+week, "secret", mismatch)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("week mismatch = %d, want 400", rr.Code)
+	}
+	invalid := radarPayload(week)
+	invalid.Decision.Action = "buy"
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/radar/"+week, "secret", invalid)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid action = %d, want 400", rr.Code)
+	}
+	badURL := radarPayload(week)
+	badURL.Sources[0].URL = "file:///etc/passwd"
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/radar/"+week, "secret", badURL)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid source URL = %d, want 400", rr.Code)
+	}
+	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/radar/not-a-week", "secret", radarPayload(week))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid week = %d, want 400", rr.Code)
+	}
+	rr = doJSON(t, srv, http.MethodGet, "/api/ingest/radar/"+week, "secret", nil)
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET ingest radar = %d, want 405", rr.Code)
+	}
+
+	oversized := []byte(`{"schema_version":1,"week":"2026-W50","padding":"` + strings.Repeat("x", maxRadarBodyBytes) + `"}`)
+	rr = do(srv, http.MethodPost, "/api/ingest/radar/"+week, requestOptions{token: "secret", body: oversized})
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized radar = %d, want 413", rr.Code)
+	}
+}
+
+func TestConfigAndStatus(t *testing.T) {
+	srv, _, now := testServer(t, "secret")
+	for _, payload := range []*model.HostSnapshot{
+		hostPayload("workstation-a", ago(now, 30), sampleItem("a", 1, "in_progress", true)),
+		hostPayload("server-arm64", ago(now, 7200), sampleItem("b", 1, "planned", false)),
+	} {
+		rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/"+payload.HostID+"/items", "secret", payload)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("push: %d", rr.Code)
+		}
+	}
+	rr := doJSON(t, srv, http.MethodPost, "/api/ingest/radar/2026-W50", "secret", radarPayload("2026-W50"))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("radar push: %d", rr.Code)
+	}
+
+	cfgRR := doJSON(t, srv, http.MethodGet, "/api/config", "", nil)
+	if cfgRR.Code != http.StatusOK {
+		t.Fatalf("config = %d", cfgRR.Code)
+	}
+	cfg := decode[configResponse](t, cfgRR)
+	if cfg.SiteTitle != "Test Fleet" || cfg.GrafanaURL != "https://grafana.example.com/d/fleet" {
+		t.Errorf("config = %+v", cfg)
+	}
+	if cfg.HostCount != 2 || cfg.OnlineHostCount != 1 || cfg.LatestRadarWeek != "2026-W50" {
+		t.Errorf("config counts = %+v", cfg)
+	}
+	if cfg.OfflineThresholdSeconds != 600 || cfg.Version != "test-version" {
+		t.Errorf("config defaults = %+v", cfg)
+	}
+
+	statusRR := doJSON(t, srv, http.MethodGet, "/api/status", "", nil)
+	if statusRR.Code != http.StatusOK {
+		t.Fatalf("status = %d", statusRR.Code)
+	}
+	status := decode[map[string]any](t, statusRR)
+	if status["status"] != "ok" || status["offline_host_count"] != float64(1) || status["online_host_count"] != float64(1) {
+		t.Errorf("status = %v", status)
+	}
+}

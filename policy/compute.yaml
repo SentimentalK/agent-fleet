@@ -44,6 +44,18 @@ environments:
     avoid:
       - "Ad-hoc builds, interactive compilation, or experimental agent sandboxes"
 
+board:
+  # Fleet board publishing. The target URL and per-host identity belong in the
+  # gitignored policy/compute.local.yaml; keep the public defaults empty.
+  url: ""
+  host_id: ""
+  host_label: ""
+  bot_name: "Chief Of Staff"
+  # Optional {project: [keywords]} map, merged from policy/compute.local.yaml.
+  project_rules: {}
+  # Optional case-sensitive Python regex; matching item titles are not published.
+  exclude_title_regex: ""
+
 telemetry:
   # Leave empty in the public repository; set your local/Tailscale endpoint in policy/compute.local.yaml.
   vm_url: ""

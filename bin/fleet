@@ -8,10 +8,12 @@ usage() {
 Usage: fleet <command> [args...]
 
 Commands:
-  probe      On-the-fly live discovery and dispatch candidate selection
-  doctor     Deterministic health check for bots, models, compute, and auth
-  cooldown   Manage short-TTL 429 / transient error circuit-breaker entries
-  bootstrap  Idempotently preview or apply bot symlinks and templates
+  probe          On-the-fly live discovery and dispatch candidate selection
+  doctor         Deterministic health check for bots, models, compute, and auth
+  cooldown       Manage short-TTL 429 / transient error circuit-breaker entries
+  bootstrap      Idempotently preview or apply bot symlinks and templates
+  sync-board     Publish this host's Orca Items to the fleet board
+  publish-radar  Validate and publish a weekly model-market radar snapshot
 EOF
 }
 
@@ -35,6 +37,12 @@ case "$cmd" in
     ;;
   bootstrap)
     exec python3 "$REPO_ROOT/bots/bootstrap.py" "$@"
+    ;;
+  sync-board)
+    exec python3 "$REPO_ROOT/tools/sync_board.py" "$@"
+    ;;
+  publish-radar)
+    exec python3 "$REPO_ROOT/tools/publish_radar.py" "$@"
     ;;
   -h|--help|help)
     usage

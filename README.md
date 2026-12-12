@@ -25,15 +25,23 @@ Public-safe personal AI control plane: bot definitions, minimal static model/com
 ```text
 agent-fleet/
 ├── bin/
-│   └── fleet                          # Unified CLI wrapper (probe | doctor | cooldown | bootstrap)
+│   └── fleet                          # Unified CLI wrapper (probe | doctor | cooldown | bootstrap | sync-board | publish-radar)
 ├── bots/
 │   ├── bootstrap.py                   # Idempotent bot symlink & template installer (--dry-run / --apply)
 │   └── chief-of-staff/
 │       ├── SOUL.md                    # Canonical Chief of Staff bot persona & routing rules
 │       └── MEMORY.template.md         # Minimal pointer template for ~/.orca/bots/chief-of-staff/MEMORY.md
+├── dashboard/
+│   ├── cmd/fleet-board/main.go        # Go stdlib server: env config, timeouts, graceful shutdown
+│   ├── internal/model/                # Schema-v1 types + fail-closed validators
+│   ├── internal/store/                # Atomic per-host/per-week JSON store + multi-host merge
+│   ├── internal/server/               # HTTP contract, Bearer auth, security headers
+│   ├── web/                           # Embedded zero-build SPA (index.html, styles.css, app.js)
+│   ├── Dockerfile                     # Multi-stage ARM64 static binary on distroless nonroot
+│   └── README.md                      # Build/run/env/API/storage docs
 ├── policy/
 │   ├── models.yaml                    # Static model plans, privacy constraints, and pro/lite/brain profiles with profile_matrix
-│   ├── compute.yaml                   # Generic 4-environment compute routing policy
+│   ├── compute.yaml                   # Generic 4-environment compute + board publishing policy
 │   └── compute.local.example.yaml     # Example gitignored policy/compute.local.yaml override
 ├── secrets/
 │   ├── layout.yaml                    # Generic Infisical project/path contract (zero values)
@@ -41,7 +49,9 @@ agent-fleet/
 ├── tools/
 │   ├── probe.py                       # On-the-fly live discovery & dispatch candidate selector
 │   ├── doctor.py                      # Deterministic health checker (--json / --quiet-ok)
-│   └── cooldown.py                    # Short-TTL 429 / transient error circuit breaker
+│   ├── cooldown.py                    # Short-TTL 429 / transient error circuit breaker
+│   ├── sync_board.py                  # Publish this host's Orca Items + live workers to the board
+│   └── publish_radar.py               # Validate weekly radar JSON; push board + VictoriaMetrics
 └── tests/                             # Unit test suite (python3 -m unittest)
 ```
 
@@ -86,7 +96,39 @@ cp secrets/layout.local.example.yaml secrets/layout.local.yaml
 ./bin/fleet bootstrap --list
 ./bin/fleet bootstrap --bot chief-of-staff --dry-run
 ./bin/fleet bootstrap --bot chief-of-staff --apply
+
+# Publish this host's Orca Items to the fleet board (token comes from env only)
+FLEET_INGEST_TOKEN=... ./bin/fleet sync-board --url https://fleet.example.com --host-id workstation-a
+./bin/fleet sync-board --dry-run
+
+# Validate and publish a weekly model-market radar snapshot
+FLEET_INGEST_TOKEN=... ./bin/fleet publish-radar --file .runtime/radar/2026-W50.json
+./bin/fleet publish-radar --file .runtime/radar/2026-W50.json --dry-run
 ```
+
+## Fleet Dashboard (`dashboard/`)
+
+A Go stdlib single-binary service serves two read views and accepts independent
+per-host pushes. The SPA is embedded with `go:embed`; there is no Node build.
+
+- **Tasks Board:** five Orca status columns merged across hosts, a host
+  online/offline strip, per-card host badges, and `working` / `idle` /
+  `stale_working` / `host_offline` activity derived at request time.
+- **Model Radar:** weekly decision card, USD/CAD summary, sortable three-tier
+  model table, week history switcher, and an optional Grafana link from
+  `FLEET_GRAFANA_URL`.
+- **Storage:** one atomic JSON file per host (`/data/hosts/<host_id>.json`) and
+  per ISO week (`/data/radar/YYYY-Www.json`). Offline hosts never lose cards and
+  publishers never clobber each other.
+- **Auth:** read routes sit behind Traefik BasicAuth in the cluster; ingest
+  routes use a constant-time `Authorization: Bearer` check inside the app on a
+  separate Ingress rule, avoiding the BasicAuth/Bearer header collision.
+
+Configure publishing in gitignored `policy/compute.local.yaml` (`board.url`,
+`board.host_id`, `board.host_label`, optional `board.project_rules` and
+`board.exclude_title_regex`). `FLEET_INGEST_TOKEN` is read from the environment
+only, never from YAML or argv. See `dashboard/README.md` for the full API,
+environment, and build contract.
 
 ## Two-axis routing (visibility × cognitive tier)
 
