@@ -9,10 +9,48 @@ default_profile_by_repo:
   public: lite
   private: pro
 
+# Axis 2 (orthogonal to repo visibility): cognitive tier.
+#   brain = Frontier Brain: low-token, high-ambiguity 0->1 work with no acceptance command yet.
+#   hands = Execution Hands: high-token, spec-driven, verifiable execution of a frozen blueprint.
+cognitive_tiers:
+  brain:
+    description: "Frontier Brain: open-ended research & hypothesis framing, product/UX/IA design, architecture trade-offs with no existing wheel, high-level Conductor from a bare goal."
+  hands:
+    description: "Execution Hands: implement/test from a crisp blueprint, debug against clear failure signals, k8s/CI packaging, mechanical search & data gathering, routine independent review."
+
+# Repo visibility x cognitive tier -> profile. Used only when --profile is omitted AND a tier resolves.
+profile_matrix:
+  public:
+    brain: brain
+    hands: lite
+  private:
+    brain: brain
+    hands: pro
+
+# Task nature -> cognitive tier + default role (used by --task-nature; --role still wins for the role).
+task_natures:
+  research:            {cognitive_tier: brain, role: "调研"}
+  design:              {cognitive_tier: brain, role: "设计"}
+  architecture:        {cognitive_tier: brain, role: "设计"}
+  frontier-conductor:  {cognitive_tier: brain, role: Conductor}
+  implement:           {cognitive_tier: hands, role: "编码、测试、脚本"}
+  debug:               {cognitive_tier: hands, role: "编码、测试、脚本"}
+  packaging:           {cognitive_tier: hands, role: "编码、测试、脚本"}
+  gathering:           {cognitive_tier: hands, role: "采集"}
+  review:              {cognitive_tier: hands, role: "独立 Review"}
+  execution-conductor: {cognitive_tier: hands, role: Conductor}
+
+# Brain-native roles: infer the cognitive tier when neither --cognitive-tier nor --task-nature is given.
+role_cognitive_tier:
+  "调研": brain
+  "设计": brain
+
 constraints:
   - "Public repositories (--repo public) default to profile 'lite' (OpenCode Go / opencode-go/deepseek-v4.1-flash) when --profile is omitted."
   - "Private repositories (--repo private) default to profile 'pro' and MUST strictly filter to plans with allowed_repos: all (e.g. Antigravity, Claude)."
   - "public_only plans (e.g. OpenCode Go / DeepSeek) are never eligible for private repositories."
+  - "Cognitive tier (--cognitive-tier brain|hands or --task-nature) is orthogonal to visibility: when --profile is omitted, profile_matrix picks public x hands -> lite, private x hands -> pro, any x brain -> brain."
+  - "Profile 'brain' is pro-tier only and never falls back to lite; zero frontier candidates fails closed (exit 1)."
 
 plans:
   Antigravity:
@@ -106,6 +144,9 @@ role_aliases:
   hard: "困难实现、高风险 Review"
   review: "独立 Review"
   autonomous: "自主 Worker"
+  research: "调研"
+  design: "设计"
+  gathering: "采集"
 
 profiles:
   pro:
@@ -157,6 +198,19 @@ profiles:
         - "Antigravity / gemini-4-neon"
         - "Claude / claude-opus-5-5"
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "调研":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "设计":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "采集":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+        - "Antigravity / gemini-4-hydrogen"
+        - "Antigravity / gemini-4-neon"
+        - "Claude / claude-haiku-5-5"
 
   lite:
     description: "Low-cost full-stack profile for public repositories: uses lite tier only."
@@ -177,3 +231,63 @@ profiles:
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
       "自主 Worker":
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "调研":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "设计":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+      "采集":
+        - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+
+  brain:
+    description: "Frontier Brain profile for low-token, high-ambiguity 0->1 work (research, product/UX/IA design, architecture trade-offs, high-level Conductor). Pro tier only; never falls back to lite so a Brain task is never silently handed to Hands."
+    allowed_tiers:
+      - pro
+    routing:
+      Conductor:
+        - "Claude / claude-fable-5-2"
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "续跑 Conductor":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      Master:
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "调研":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "设计":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+      "困难实现、高风险 Review":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-neon"
+      "独立 Review":
+        - "Claude / claude-opus-5-5"
+        - "Antigravity / claude-opus-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "Claude / claude-sonnet-5-5"
+      "看图":
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-neon"
+      "编码、测试、脚本":
+        - "Antigravity / gemini-4-neon"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Claude / claude-sonnet-5-5"
+      "自主 Worker":
+        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-neon"
+        - "Claude / claude-opus-5-5"
+      "采集":
+        - "Antigravity / gemini-4-neon"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Claude / claude-sonnet-5-5"

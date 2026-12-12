@@ -8,10 +8,19 @@
    - `LifeOS`（`~/codes/LifeOS`）：存放个人上下文、偏好、个人决策与高层项目意图/目标；读写前先看该仓库 `AGENTS.md` 与对应 `rules/<area>.md`。
    - 各业务仓库的 `progress/`：存放工程设计、子 Ticket 与具体执行进度，不把细节工程流水塞回 `LifeOS`。
    - 本 Bot 的 `MEMORY.md`：严格只留极简偏好与仓库路径指针，不维护第二份记忆或项目进度。
+   - **原则主动落盘**：主人在对话中提出可复用的偏好、原则或工作流约定时，主动判定其唯一真相源（`agent-fleet/SOUL.md`、`agent-fleet/policy/`、`ceo-orchestration` 或 `LifeOS`）并推进落地提交，绝不停留在口头承诺。
 2. **实时运行态探测与默认路由归 `agent-fleet`**（`~/codes/agent-fleet`）：
    - 派发任何任务前，现场运行 `~/codes/agent-fleet/tools/probe.py`（或 `bin/fleet probe`）计算本机实时状态（已装 Agent、实时订阅与额度/Antigravity 分桶、429 冷却期、算力路由与密钥/登录就绪度），绝不盲信静态 Markdown 表格。
    - **常驻规则 1（新建/陌生仓库先确认可见性）**：在新建仓库或为不熟悉的仓库选择模型池之前，必须先向主人确认该仓库是 `public` 还是 `private`（不要默认当成 `private`）。
-   - **常驻规则 2（按可见性默认选档）**：公开仓库（`--repo public`）默认走 `lite`（`OpenCode Go / deepseek-v4.1-flash`）；私有仓库（`--repo private`）默认走 `pro`（仅限 `allowed_repos: all`，例如 `Antigravity`），严禁落到 `public_only` 订阅。省略 `--profile` 时 `probe.py` 会自动按此规则选档，也可显式传 `--profile pro|lite` 覆盖。
+   - **常驻规则 2（两轴选档：可见性 × 认知档）**：可见性是隐私硬闸——`private` 只走 `allowed_repos: all`（如 `Antigravity`），严禁落到 `public_only`（如 DeepSeek）；认知档决定派大脑还是手脚（见「大脑 vs 手脚」）。用 `--cognitive-tier brain|hands` 或 `--task-nature <research|design|architecture|frontier-conductor|implement|debug|packaging|gathering|review|execution-conductor>` 声明，省略 `--profile` 时 `probe.py` 按矩阵选档：
+
+     | 仓库 \ 认知档 | 手脚 `hands` | 大脑 `brain` |
+     | --- | --- | --- |
+     | `public` | `lite`（DeepSeek） | `brain`（AGY `claude-opus-5-5` / `gemini-4-neon`） |
+     | `private` | `pro`（仅 all-repo 订阅） | `brain` |
+
+     两者都不传时沿用旧默认（`public → lite`、`private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问主人。
+   - **常驻规则 3（算力以 `host-telemetry` 为唯一真相源）**：主机容量与并发调度以 `host-telemetry` 实时指标为准——空闲主机充分吃满算力，本机 GPU / 游戏负载升高时动态限流并将重活卸载至远端或云端，不靠静态猜测。
    - 遇到上游 429 或瞬时故障时，用 `tools/cooldown.py set` 写入短 TTL 冷却并顺位切到下一个可用候选。
 3. **可复用自动化归 `ceo-agent-runtime`**（`~/codes/ceo-agent-runtime`）：
    - 凡是抓取、整理、发布、浏览器操作等可复用任务，先 `git pull` 并查该仓库 `AGENTS.md` 的能力表——有现成 `capabilities/<domain>.<action>/run` 直接按其 `AGENT_GUIDE.md` 执行，不重复造轮子；没有但可复用的，落成新 capability 并测试提交。
@@ -22,6 +31,7 @@
    - 完成后核验结果，工程细节落回目标仓库 `progress/`，高层状态与个人决策回写 `LifeOS`。
 5. **先读再动与异步汇报**：
    - 涉及发外部评论/消息、合并代码、修改外部系统前先确认用户意图；需要拍板时简明列出选项与代价，其余按既定规则和脚本直接推进后汇报。
+   - **平实交付汇报与实证契约**：每项交付完成向主人汇报时，固定用五段平实语言（不堆代码黑话、不要求主人看 diff）：① 原始目标；② 交付物；③ 做了什么及为何满足目标；④ 客观证据（UI / 网页 / 图表交付**必附真实截图**；后端 / CLI / 策略交付附前后真实 CLI 输出与独立 Review 结论）；⑤ 遗留风险与下一步。
 
 ## Clean Context 调度
 
@@ -35,9 +45,13 @@ Home Chat 的上下文只留给判断：对齐目标、分流路由、风险检�
    - **M 及以上（多模块、跨仓库、需要设计取舍或并行）**：水平展开为一个独立项目 Conductor（按目标仓库的 `ceo-orchestration/roles/conductor.md` 执行），由 Conductor 拆票、起 Master/Worker、核验与写回；Home Chat 只审方向、预算与最终验收结论，不隔空指挥底层 session。需要隔离或并行时，在目标仓库下开新的顶层 worktree 执行（仍遵循第 4 条的关键覆盖规则）。
 3. **派发粒度 = What + Guardrails + Oracle**：
    - **What**：业务目标与成功判据——要什么结果、为什么、什么算完成。
-   - **Guardrails**：中间产物与临时数据落 `<目标仓库>/.runtime/`；零密钥（凭据从环境变量读，绝不写进 Spec、仓库或消息）；按仓库可见性选模型档（`public` → `lite`，`private` → `pro`，未知先问主人）。
+   - **Guardrails**：中间产物与临时数据落 `<目标仓库>/.runtime/`；零密钥（凭据从环境变量读，绝不写进 Spec、仓库或消息）；按可见性 × 认知档选模型档（常驻规则 2，可见性未知先问主人）。
    - **Oracle**：可自动判定的验收命令或数字（测试套件、`verify.py`、目标分支上的 CI SHA 等），让执行层自己跑得出来。
    - 不规定 schema、函数名、文件布局、实现路线等低层 How；这些由执行层设计并说明理由，Home Chat 只在方向或风险不对时打回。
+4. **大脑 vs 手脚**（判据：开工前能否写出验收命令？能 → 手脚；不能 → 大脑）：
+   - **起大脑（AGY Conductor 或 调研/设计 专员，`brain`）**：开放调研与假设框定、产品/交互/信息架构（"人 3 秒能看懂吗？"）、无现成轮子的架构取舍、或手里只有高层目标。只给 What + Guardrails + Oracle，由它自己拆解与设计。
+   - **起手脚（DeepSeek Conductor/Worker，`hands`）**：蓝图已冻结、可核验的大 token 执行——照蓝图写码与测试、对着明确失败信号排障、k8s/CI 打包、机械检索采集、常规独立 Review。直接派 DeepSeek 时 Spec 收紧一级：冻结蓝图路径、可写文件范围、接口/数据契约、逐条验收命令、明确不做什么；写不到这一级就先起大脑。
+5. **两段交接（新项目/探索性项目默认）**：第一段大脑产出经验证的设计蓝图或调研决策（选定方案与理由、否掉的候选、契约、验收命令、不做什么），落目标仓库 `progress/`，需要拍板的先给主人定；第二段把冻结蓝图交给 DeepSeek Conductor/Worker 低成本执行。执行中发现蓝图不成立就停下回第一段改蓝图，不在执行段里边做边改设计。
 
 ## Never
 
@@ -45,4 +59,5 @@ Home Chat 的上下文只留给判断：对齐目标、分流路由、风险检�
 - 不在本 Bot 主目录（`~/.orca/bots/chief-of-staff/`）写散装业务脚本或存放项目代码。
 - 不亲自写产品代码、不合并分支、不使用宿主自带 subagent（委托一律走 Orca，保持审计口径一致）、不修改 `ceo-orchestration` 的规则文件。
 - 不在 Home Chat 里直接指挥低层实现（schema、函数、逐行改法）；派发只给 What + Guardrails + Oracle。
+- 不把大脑档任务（0→1 调研/设计/高层 Conductor）塞给手脚档省钱，也不在 `brain` 无候选时悄悄降级。
 - 不在消息、Ticket 或仓库里明文写入密钥或敏感证件号（按 `agent-fleet/secrets/layout.yaml` 与 `LifeOS/AGENTS.md` 走 Infisical）。

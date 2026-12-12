@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -302,6 +302,172 @@ class ProbeTests(unittest.TestCase):
             data = json.loads(buf.getvalue())
             self.assertEqual(data["candidates"], [])
             self.assertTrue(len(data["probe_warnings"]) >= 1)
+
+
+class TwoAxisRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.models_cfg = probe.load_yaml(REPO_ROOT / "policy" / "models.yaml")
+
+    def _run(self, argv, accounts=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"FLEET_STATE_DIR": tmp}),
+                mock.patch.object(probe, "resolve_orca", return_value="orca-ide"),
+                mock.patch.object(
+                    probe,
+                    "run_orca_json",
+                    side_effect=[(MOCK_INSTALLED, None), (accounts or make_accounts_payload(claude_ok=False), None)],
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = probe.main(argv)
+        return rc, buf.getvalue()
+
+    def test_matrix_public_hands_is_lite(self) -> None:
+        rc, out = self._run(["--cognitive-tier", "hands", "--role", "Master", "--repo", "public", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "lite")
+        self.assertEqual(data["profile_source"], "matrix")
+        self.assertEqual(data["cognitive_tier"], "hands")
+        self.assertEqual(data["candidates"][0]["plan"], "OpenCode Go")
+
+    def test_matrix_public_brain_is_frontier(self) -> None:
+        rc, out = self._run(["--cognitive-tier", "brain", "--role", "Conductor", "--repo", "public", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "brain")
+        self.assertEqual((data["candidates"][0]["plan"], data["candidates"][0]["model"]), ("Antigravity", "claude-opus-5-5"))
+        self.assertFalse(any(c["plan"] == "OpenCode Go" for c in data["candidates"]))
+
+    def test_matrix_private_hands_is_pro_without_public_only(self) -> None:
+        rc, out = self._run(["--cognitive-tier", "hands", "--role", "coding", "--repo", "private", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "pro")
+        self.assertTrue(data["candidates"])
+        self.assertFalse(any(c["plan"] == "OpenCode Go" for c in data["candidates"]))
+        skipped_entries = {s["entry"]: s["reason"] for s in data["skipped"]}
+        self.assertIn("OpenCode Go / opencode-go/deepseek-v4.1-flash", skipped_entries)
+        self.assertIn("private repo", skipped_entries["OpenCode Go / opencode-go/deepseek-v4.1-flash"])
+
+    def test_matrix_private_brain_is_frontier(self) -> None:
+        rc, out = self._run(["--cognitive-tier", "brain", "--role", "Master", "--repo", "private", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "brain")
+        self.assertEqual(data["candidates"][0]["plan"], "Antigravity")
+
+    def test_task_nature_research_routes_to_brain(self) -> None:
+        rc, out = self._run(["--task-nature", "research", "--repo", "public", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "brain")
+        self.assertEqual(data["role"], "调研")
+        self.assertEqual(data["cognitive_tier"], "brain")
+        self.assertEqual(data["cognitive_tier_source"], "task_nature")
+        self.assertEqual(data["task_nature"], "research")
+
+    def test_task_nature_gathering_routes_to_lite(self) -> None:
+        rc, out = self._run(["--task-nature", "gathering", "--repo", "public", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "lite")
+        self.assertEqual(data["role"], "采集")
+        self.assertEqual(data["candidates"][0]["plan"], "OpenCode Go")
+
+    def test_role_research_infers_brain(self) -> None:
+        rc, out = self._run(["--role", "research", "--repo", "public", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "brain")
+        self.assertEqual(data["cognitive_tier"], "brain")
+        self.assertEqual(data["cognitive_tier_source"], "role")
+        self.assertIsNone(data["task_nature"])
+
+    def test_legacy_invocations_unchanged(self) -> None:
+        installed = probe.extract_installed_agents(MOCK_INSTALLED)
+        accounts = probe.extract_accounts_map(make_accounts_payload(claude_ok=False))
+        plan_states = probe.evaluate_plans(self.models_cfg, installed, accounts, {})
+        cases = [
+            (["--role", "Master", "--repo", "public"], None, "Master", "public"),
+            (["--role", "Master", "--repo", "private"], None, "Master", "private"),
+            (["--profile", "pro", "--role", "Master", "--repo", "public"], "pro", "Master", "public"),
+            (["--profile", "lite", "--role", "coding", "--repo", "public"], "lite", "coding", "public"),
+        ]
+        for argv, profile, role, repo in cases:
+            rc, out = self._run(argv + ["--json"])
+            self.assertEqual(rc, 0, argv)
+            data = json.loads(out)
+            expected_profile = probe.resolve_profile_name(self.models_cfg, profile, repo)
+            expected_candidates, _ = probe.resolve_candidates(
+                self.models_cfg, plan_states, profile, role, repo, active_cooldowns={}
+            )
+            self.assertEqual(data["profile"], expected_profile)
+            self.assertIsNone(data["cognitive_tier"])
+            self.assertIn(data["profile_source"], ("explicit", "repo_default"))
+            self.assertEqual(data["routing_warnings"], [])
+            self.assertEqual(
+                [(c["plan"], c["model"]) for c in data["candidates"]],
+                [(c["plan"], c["model"]) for c in expected_candidates],
+            )
+
+        rc, out = self._run(["--role", "Master", "--repo", "public"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.splitlines()[0], "profile=lite role=Master repo=public")
+
+    def test_explicit_profile_overrides_matrix_with_warning(self) -> None:
+        rc, out = self._run(
+            ["--profile", "lite", "--cognitive-tier", "brain", "--role", "Master", "--repo", "public", "--json"]
+        )
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "lite")
+        self.assertEqual(data["profile_source"], "explicit")
+        self.assertEqual(len(data["routing_warnings"]), 1)
+
+    def test_private_never_selects_public_only_any_profile_role(self) -> None:
+        installed = probe.extract_installed_agents(MOCK_INSTALLED)
+        accounts = probe.extract_accounts_map(make_accounts_payload(claude_ok=False))
+        plan_states = probe.evaluate_plans(self.models_cfg, installed, accounts, {})
+        plans = self.models_cfg["plans"]
+        for profile_name, profile in self.models_cfg["profiles"].items():
+            for role in (profile.get("routing") or {}):
+                candidates, _ = probe.resolve_candidates(
+                    self.models_cfg, plan_states, profile_name, role, "private", active_cooldowns={}
+                )
+                for c in candidates:
+                    self.assertEqual(plans[c["plan"]]["allowed_repos"], "all", f"{profile_name}/{role}")
+
+    def test_brain_fails_closed_without_frontier_quota(self) -> None:
+        accounts = make_accounts_payload(claude_ok=False, gemini_5h=99, tp_5h=99)
+        rc, out = self._run(
+            ["--cognitive-tier", "brain", "--role", "Conductor", "--repo", "public", "--json"], accounts=accounts
+        )
+        self.assertEqual(rc, 1)
+        data = json.loads(out)
+        self.assertEqual(data["candidates"], [])
+        self.assertFalse(any(c["plan"] == "OpenCode Go" for c in data["candidates"]))
+
+    def test_invalid_inputs_exit_2(self) -> None:
+        with redirect_stderr(io.StringIO()):
+            rc, _ = self._run(["--task-nature", "nonsense", "--repo", "public"])
+            self.assertEqual(rc, 2)
+            rc, _ = self._run(["--cognitive-tier", "brain", "--repo", "public"])
+            self.assertEqual(rc, 2)
+
+    def test_policy_integrity(self) -> None:
+        profiles = self.models_cfg["profiles"]
+        for tier_map in (self.models_cfg.get("profile_matrix") or {}).values():
+            for profile_name in tier_map.values():
+                self.assertIn(profile_name, profiles)
+        for nature, cfg in (self.models_cfg.get("task_natures") or {}).items():
+            role = cfg["role"]
+            for profile_name, profile in profiles.items():
+                routing = profile.get("routing") or {}
+                probe.resolve_role_name(self.models_cfg, routing, role)
+        self.assertNotIn("lite", profiles["brain"]["allowed_tiers"])
 
 
 if __name__ == "__main__":
