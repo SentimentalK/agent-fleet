@@ -1329,3 +1329,88 @@ body.drawer-open {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- login ---------- */
+
+.login-page {
+  background: radial-gradient(circle at 50% -10%, var(--accent-soft) 0%, var(--bg) 55%);
+}
+
+.login-main {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(100vh - 3.5rem);
+  padding: 2rem 1rem 3rem;
+}
+
+.login-card {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  width: min(24rem, 100%);
+  padding: 1.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+
+.login-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.login-title {
+  font-size: 1.25rem;
+  letter-spacing: -0.01em;
+}
+
+.login-subtitle {
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+.login-error {
+  padding: 0.55rem 0.7rem;
+  background: var(--red-soft);
+  border: 1px solid color-mix(in srgb, var(--red) 30%, var(--border));
+  border-radius: 8px;
+  color: var(--red);
+  font-size: 0.875rem;
+}
+
+.login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.login-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.login-input {
+  padding: 0.55rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  color: inherit;
+}
+
+.login-input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.login-submit {
+  justify-content: center;
+  padding: 0.55rem 0.75rem;
+}
+

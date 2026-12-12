@@ -136,6 +136,10 @@ async function fetchJSON(path) {
     headers: { Accept: "application/json" },
     cache: "no-store",
   });
+  if (resp.status === 401) {
+    window.location.assign("/login");
+    throw new Error("HTTP 401: sign in required");
+  }
   if (!resp.ok) {
     let detail = "";
     try {
@@ -174,6 +178,8 @@ async function loadConfig() {
   } else {
     link.hidden = true;
   }
+  const signout = document.getElementById("signout");
+  if (signout) signout.hidden = !state.config.ui_auth_enabled;
 }
 
 async function loadBoard() {
@@ -1111,6 +1117,16 @@ function bindEvents() {
     renderBoard();
   });
   document.getElementById("refresh").addEventListener("click", refresh);
+  const signout = document.getElementById("signout");
+  if (signout) {
+    signout.addEventListener("click", async () => {
+      try {
+        await fetch("/auth/logout", { method: "POST", headers: { Accept: "application/json" } });
+      } finally {
+        window.location.assign("/login");
+      }
+    });
+  }
   document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeDrawer();
