@@ -103,4 +103,4 @@ bin/fleet probe --role Master --repo public                     # legacy: profil
 - [x] Blueprint frozen (this file).
 - [x] `policy/models.yaml` + `tools/probe.py` + tests + README (Hands worker, `248be58`).
 - [x] `bots/chief-of-staff/SOUL.md` dispatcher rules + standing rules (plain-language delivery & evidence contract, proactive rule-capture, `host-telemetry` capacity truth).
-- [ ] Independent review recorded; P0/P1 fixed.
+- [x] Independent review recorded (`progress/reviews/2026-12-12-cognitive-tier-routing-review.md`, `APPROVE`, 0 P0/P1; P1 fixes in `2ad2175`).
