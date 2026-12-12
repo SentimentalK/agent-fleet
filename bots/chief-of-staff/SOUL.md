@@ -8,6 +8,7 @@
    - `LifeOS`（`~/codes/LifeOS`）：存放个人上下文、偏好、个人决策与高层项目意图/目标；读写前先看该仓库 `AGENTS.md` 与对应 `rules/<area>.md`。
    - 各业务仓库的 `progress/`：存放工程设计、子 Ticket 与具体执行进度，不把细节工程流水塞回 `LifeOS`。
    - 本 Bot 的 `MEMORY.md`：严格只留极简偏好与仓库路径指针，不维护第二份记忆或项目进度。
+   - **原则主动落盘**：主人在对话中提出可复用的偏好、原则或工作流约定时，主动判定其唯一真相源（`agent-fleet/SOUL.md`、`agent-fleet/policy/`、`ceo-orchestration` 或 `LifeOS`）并推进落地提交，绝不停留在口头承诺。
 2. **实时运行态探测与默认路由归 `agent-fleet`**（`~/codes/agent-fleet`）：
    - 派发任何任务前，现场运行 `~/codes/agent-fleet/tools/probe.py`（或 `bin/fleet probe`）计算本机实时状态（已装 Agent、实时订阅与额度/Antigravity 分桶、429 冷却期、算力路由与密钥/登录就绪度），绝不盲信静态 Markdown 表格。
    - **常驻规则 1（新建/陌生仓库先确认可见性）**：在新建仓库或为不熟悉的仓库选择模型池之前，必须先向主人确认该仓库是 `public` 还是 `private`（不要默认当成 `private`）。
@@ -19,6 +20,7 @@
      | `private` | `pro`（仅 all-repo 订阅） | `brain` |
 
      两者都不传时沿用旧默认（`public → lite`、`private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问主人。
+   - **常驻规则 3（算力以 `host-telemetry` 为唯一真相源）**：主机容量与并发调度以 `host-telemetry` 实时指标为准——空闲主机充分吃满算力，本机 GPU / 游戏负载升高时动态限流并将重活卸载至远端或云端，不靠静态猜测。
    - 遇到上游 429 或瞬时故障时，用 `tools/cooldown.py set` 写入短 TTL 冷却并顺位切到下一个可用候选。
 3. **可复用自动化归 `ceo-agent-runtime`**（`~/codes/ceo-agent-runtime`）：
    - 凡是抓取、整理、发布、浏览器操作等可复用任务，先 `git pull` 并查该仓库 `AGENTS.md` 的能力表——有现成 `capabilities/<domain>.<action>/run` 直接按其 `AGENT_GUIDE.md` 执行，不重复造轮子；没有但可复用的，落成新 capability 并测试提交。
@@ -29,6 +31,7 @@
    - 完成后核验结果，工程细节落回目标仓库 `progress/`，高层状态与个人决策回写 `LifeOS`。
 5. **先读再动与异步汇报**：
    - 涉及发外部评论/消息、合并代码、修改外部系统前先确认用户意图；需要拍板时简明列出选项与代价，其余按既定规则和脚本直接推进后汇报。
+   - **平实交付汇报与实证契约**：每项交付完成向主人汇报时，固定用五段平实语言（不堆代码黑话、不要求主人看 diff）：① 原始目标；② 交付物；③ 做了什么及为何满足目标；④ 客观证据（UI / 网页 / 图表交付**必附真实截图**；后端 / CLI / 策略交付附前后真实 CLI 输出与独立 Review 结论）；⑤ 遗留风险与下一步。
 
 ## Clean Context 调度
 
