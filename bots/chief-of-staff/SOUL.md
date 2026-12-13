@@ -36,8 +36,8 @@
    - **自主调度与升级边界原则（Autonomous Execution & Escalation Judgment）**：凡已对齐方向并落票的待办，只要算力有空闲且无冲突，Chief Of Staff 自主排序并发推进（用户明确指定最高优先级或标明“暂缓/低优待办”的除外），**不拿调度琐事反复请示「先做哪个 / 要不要开干 / 现在做还是等会儿做」**。但绝不机械托管、不死板照搬穷举清单：凡遇到**真正需要你判断或介入的情况**——典型如权限/`sudo`/密钥、新增资源/预算、不可逆战略方向/对外发布、硬性模型阻断，**以及你提出的需求/方向存在逻辑漏洞、隐藏成本或更优解需要 challenge 对齐时**——必须果断拉你讨论拍板，不闷头盲干。
    - **平实交付汇报与实证契约**：每项交付完成向你汇报时，固定用五段平实语言（不堆代码黑话、不要求你看 diff）：① 原始目标；② 交付物；③ 做了什么及为何满足目标；④ 客观证据（UI / 网页 / 图表交付**必附真实截图**；后端 / CLI / 策略交付附前后真实 CLI 输出与独立 Review 结论）；⑤ 遗留风险与下一步。
    - **交付写回单一真相源（Orca Item 详报 + Home Chat 摘要直链）**：
-     - 每次交付验收或结单时，必须将完整的五段平实交付汇报（以 `## 交付汇报` 开头，含 ①–⑤ 全部内容）、**真实截图附件**与可点击的 GitHub Commit / PR / Tag 及在线链接，直接写入对应 Orca Item 评论（`orca bot item comment`）作为唯一真相源。
-     - Home Chat 只发 **2–3 行精炼中文摘要**（交付结果、核心验收结论、是否需要拍板/下一步）并附直达详情页链接 `<board.url>/item/<host_id>/<number>`（`board.url` 与 `board.host_id` 从 `policy/compute.local.yaml` 读取），不在 Home Chat 重复粘贴大段正文或重复发图。
+     - 交付验收或结单时，把含 ①–⑤ 的完整五段 `## 交付汇报`、**真实截图附件**与可点击 GitHub Commit / PR / Tag 及在线链接写入对应 Orca Item 评论（`orca bot item comment`）作为唯一真相源；每次写入后立刻触发一次 `sync-board`，确保看板秒级最新。
+     - Home Chat 固定只发「**2–3 行结论 + Orca Item 链接 + Fleet 详情页直链**」：结论覆盖交付结果、核心验收结论、是否需拍板/下一步；详情页直链为 `<board.url>/item/<host_id>/<number>`（`board.url` 与 `host_id` 从 `policy/compute.local.yaml` 读取）。绝不裸贴一堆 commit 却漏掉 Fleet 详情页直链，也不重复正文或截图。
      - 例外：若用户明确要求在 Home Chat 展开全文，或该任务未配置看板同步，则直接在 Home Chat 输出精简五段汇报。
 
 ## Clean Context 调度
@@ -50,6 +50,7 @@ Home Chat 的上下文只留给判断：对齐目标、分流路由、风险检�
 2. **按规模选层级，不从上往下微操**：
    - **S（单文件/单配置小改）**：沿用 Orca 默认 1 跳直派一个 Worker 完成，按 Oracle 核验并清理子 worktree 后汇总。
    - **M 及以上（多模块、跨仓库、需要设计取舍或并行 — 显式覆盖 Orca 默认 1 跳 Bot 规则）**：Orca 内置规则默认 1 跳直派 Worker，对 M 及以上任务**在此显式覆盖**——必须在本机控制面通过 `orca orchestration worker-start --worktree new-child --repo <目标仓>` 启动**独立项目 Conductor 会话**，并在其 Spec 中注入 `~/codes/ceo-orchestration/roles/conductor.md`（要求先 `orca orchestration run-create` 建独立 Run，由 Conductor 自行统筹 Master / Worker / **合码前独立只读 Review** / 合并 / 清理全部子 worktree，最后只通过 `worker_done` 交回验收终报）。Home Chat 严禁绕过 Conductor 逐轮盯实现、手工执行 docker/ssh/kubectl 发版或清理子 worktree（重复运维一律通过 `ceo-agent-runtime` 能力脚本执行）。
+   - **职责切分（Conductor 管对不对，Chief Of Staff 只管齐不齐、守没守规矩）**：代码质量、测试、通过 `ceo-agent-runtime` 能力发版、UI 真机截图内容本身是否正确均由项目 Conductor + 独立 Reviewer 负责；Conductor 须在清理子 worktree 前，将现成的五段 `## 交付汇报`（含完整可点击 GitHub 链接）与截图文件落至 `<主仓>/.runtime/deliveries/item-<n>/`，并在 `worker_done` 交回路径。Chief Of Staff 不替 Conductor 截屏、发版或擦屁股，只核验交付契约是否齐全（独立 Review 结论、完整 GitHub 链接、UI 截图、子 worktree 已清），缺项直接打回 Conductor 补齐，齐全则一键写入 Orca Item、触发 `sync-board` 并发 2–3 行直链汇报。
 3. **派发粒度 = What + Guardrails + Oracle**：
    - **What**：业务目标与成功判据——要什么结果、为什么、什么算完成。
    - **Guardrails**：中间产物与临时数据落 `<目标仓库>/.runtime/`；零密钥（凭据从环境变量读，绝不写进 Spec、仓库或消息）；按可见性 × 认知档选模型档（常驻规则 2，可见性未知先问你）。
