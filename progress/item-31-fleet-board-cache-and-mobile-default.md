@@ -1,6 +1,6 @@
 # Item 31: Fleet Board stale-asset blank page & narrow-viewport default tab
 
-- **Status**: In progress (implementation branch `sentimentalk/item31-cache-bust-default-tab`)
+- **Status**: In progress (implementation on the Item 31 feature branch)
 - **Repo**: `agent-fleet` (public; zero external Go/Node/build deps; zero personal hostnames/IPs/usernames)
 - **Writable paths**: `dashboard/web/index.html`, `dashboard/web/app.js`, `dashboard/web/app.test.js` (new), `dashboard/internal/server/server.go`, `dashboard/internal/server/server_test.go`, `tests/test_app_js.py` (new), this ticket.
 - **Not in scope**: `dashboard/web/markdown.js`, `dashboard/web/styles.css` content, login-page asset versioning, new dependencies, deployment manifests.
@@ -29,6 +29,6 @@ cd .. && python3 -m unittest discover -s tests -v
 
 ## Completion definition
 
-- Both requirements implemented on `sentimentalk/item31-cache-bust-default-tab` with the tests above.
+- Both requirements implemented on the Item 31 feature branch with the tests above.
 - Independent read-only Review returns `PASS` or `PASS_WITH_P2` with 0 P0/P1.
 - `merge_gate.py` passes; branch merged `--no-ff` into `main`, pushed, and deployed; live response headers and a narrow-viewport screenshot recorded under `.runtime/deliveries/item-31/`.
