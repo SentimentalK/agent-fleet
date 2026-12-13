@@ -226,7 +226,7 @@
 
   function delimiterAlignments(line) {
     const row = splitTableRow(line);
-    if (!row || !row.cells.length) return null;
+    if (!row) return null;
     const alignments = [];
     for (const cell of row.cells) {
       if (!/^:?-+:?$/.test(cell)) return null;

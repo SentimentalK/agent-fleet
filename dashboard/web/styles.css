@@ -769,6 +769,7 @@ p {
 
 .delivery-report {
   border-top: 4px solid var(--accent);
+  align-self: stretch;
 }
 
 .delivery-head {
