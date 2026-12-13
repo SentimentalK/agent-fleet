@@ -48,6 +48,8 @@ const state = {
   refreshTimer: null,
 };
 
+let mobileStatusPinned = false;
+
 function h(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -417,6 +419,20 @@ function visibleItemsForStatus(status) {
   return filteredItems().filter((item) => item.status === status);
 }
 
+function currentStatusCounts() {
+  const counts = {};
+  for (const status of STATUS_ORDER) counts[status] = visibleItemsForStatus(status).length;
+  return counts;
+}
+
+function pickDefaultMobileStatus(counts, storedStatus) {
+  if (typeof storedStatus === "string" && storedStatus !== "") return storedStatus;
+  for (const status of STATUS_ORDER) {
+    if (counts && counts[status] > 0) return status;
+  }
+  return "needs_you";
+}
+
 function renderCard(item) {
   const card = h("a", "card card-link card--" + item.effective_activity_state);
   card.href = "/item/" + encodeURIComponent(item.host_id) + "/" + item.number;
@@ -507,7 +523,9 @@ function renderMobileStatus() {
     const count = visibleItemsForStatus(status).length;
     const btn = button(STATUS_LABELS[status] + " " + count, "mobile-tab" + (state.mobileStatus === status ? " is-active" : ""), () => {
       state.mobileStatus = status;
+      mobileStatusPinned = true;
       renderBoard();
+      saveBoardState();
     });
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", state.mobileStatus === status ? "true" : "false");
@@ -516,6 +534,10 @@ function renderMobileStatus() {
 }
 
 function renderBoard() {
+  if (!mobileStatusPinned) {
+    state.mobileStatus = pickDefaultMobileStatus(currentStatusCounts(), null);
+    mobileStatusPinned = true;
+  }
   renderHostStrip();
   renderProjectFilters();
   renderCanceledCount();
@@ -1636,7 +1658,9 @@ function applyBoardStateFromStorage() {
     search: filters.search || "",
     showCanceled: Boolean(filters.showCanceled),
   };
-  state.mobileStatus = payload.mobileStatus || "needs_you";
+  const storedStatus = payload.mobileStatus;
+  mobileStatusPinned = typeof storedStatus === "string" && storedStatus !== "";
+  if (mobileStatusPinned) state.mobileStatus = storedStatus;
   state.doneExpanded = Boolean(payload.doneExpanded);
 
   const search = document.getElementById("search");
@@ -1842,4 +1866,10 @@ async function init() {
   scheduleRefresh();
 }
 
-document.addEventListener("DOMContentLoaded", init);
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", init);
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { pickDefaultMobileStatus };
+}

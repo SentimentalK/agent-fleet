@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -244,6 +245,85 @@ func TestProbesAndAssets(t *testing.T) {
 	method := doJSON(t, srv, http.MethodPost, "/api/board", "", nil)
 	if method.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /api/board = %d, want 405", method.Code)
+	}
+}
+
+func indexAssetToken(t *testing.T, body, asset string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?:href|src)="` + regexp.QuoteMeta(asset) + `\?v=([0-9a-f]{12})"`)
+	match := pattern.FindStringSubmatch(body)
+	if match == nil {
+		t.Fatalf("index HTML has no versioned %s reference: %s", asset, body)
+	}
+	return match[1]
+}
+
+func TestIndexAssetVersionsAndCacheHeaders(t *testing.T) {
+	srv, _, _ := testServer(t, "secret")
+
+	index := doJSON(t, srv, http.MethodGet, "/", "", nil)
+	if index.Code != http.StatusOK {
+		t.Fatalf("index = %d: %s", index.Code, index.Body.String())
+	}
+	indexBody := index.Body.String()
+	for _, token := range []string{"__CSS_VERSION__", "__APP_VERSION__", "__MARKDOWN_VERSION__"} {
+		if strings.Contains(indexBody, token) {
+			t.Errorf("index HTML still contains %s", token)
+		}
+	}
+	if got := index.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("index Cache-Control = %q", got)
+	}
+
+	tokens := map[string]string{
+		"/styles.css":  indexAssetToken(t, indexBody, "/styles.css"),
+		"/markdown.js": indexAssetToken(t, indexBody, "/markdown.js"),
+		"/app.js":      indexAssetToken(t, indexBody, "/app.js"),
+	}
+	owners := map[string]string{}
+	for asset, token := range tokens {
+		if other, ok := owners[token]; ok {
+			t.Errorf("%s and %s share version %q", asset, other, token)
+		}
+		owners[token] = asset
+	}
+
+	for asset, token := range tokens {
+		cases := []struct {
+			query string
+			want  string
+		}{
+			{"?v=" + token, "public, max-age=31536000, immutable"},
+			{"", "no-cache"},
+			{"?v=000000000000", "no-cache"},
+		}
+		for _, tc := range cases {
+			rr := doJSON(t, srv, http.MethodGet, asset+tc.query, "", nil)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("GET %s%s = %d: %s", asset, tc.query, rr.Code, rr.Body.String())
+			}
+			if got := rr.Header().Get("Cache-Control"); got != tc.want {
+				t.Errorf("GET %s%s Cache-Control = %q, want %q", asset, tc.query, got, tc.want)
+			}
+		}
+		head := do(srv, http.MethodHead, asset+"?v="+token, requestOptions{})
+		if head.Code != http.StatusOK {
+			t.Fatalf("HEAD %s?v=%s = %d", asset, token, head.Code)
+		}
+		if got := head.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Errorf("HEAD %s?v=%s Cache-Control = %q", asset, token, got)
+		}
+	}
+
+	item := doJSON(t, srv, http.MethodGet, "/item/workstation-a/1", "", nil)
+	if item.Code != http.StatusOK {
+		t.Fatalf("item page = %d: %s", item.Code, item.Body.String())
+	}
+	itemBody := item.Body.String()
+	for asset, token := range tokens {
+		if !strings.Contains(itemBody, asset+"?v="+token) {
+			t.Errorf("item page is missing %s?v=%s", asset, token)
+		}
 	}
 }
 
