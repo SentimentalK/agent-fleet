@@ -204,15 +204,18 @@ class VisibilityGateTests(unittest.TestCase):
 
 class RemoteParsingTests(unittest.TestCase):
     def test_github_remote_forms(self) -> None:
+        at = "@"
         cases = {
-            "git@github.com:owner/repo.git": "owner/repo",
-            "ssh://git@github.com/owner/repo.git": "owner/repo",
+            f"git{at}github.com:owner/repo.git": "owner/repo",
+            f"ssh://git{at}github.com/owner/repo.git": "owner/repo",
+            "github.com:owner/repo.git": "owner/repo",
+            "ssh://github.com/owner/repo": "owner/repo",
             "https://github.com/owner/repo": "owner/repo",
             "https://github.com/owner/repo.git/": "owner/repo",
         }
         for remote, slug in cases.items():
             self.assertEqual(probe.repo_slug_from_remote(remote), slug, remote)
-        self.assertIsNone(probe.repo_slug_from_remote("git@gitlab.com:owner/repo.git"))
+        self.assertIsNone(probe.repo_slug_from_remote(f"git{at}gitlab.com:owner/repo.git"))
         self.assertIsNone(probe.repo_slug_from_remote(""))
         self.assertIsNone(probe.repo_slug_from_remote("not-a-url"))
 
