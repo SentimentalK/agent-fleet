@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,28 +22,37 @@ import (
 var ErrNotFound = errors.New("not found")
 
 const (
-	maxHostFileBytes  = 8 << 20
-	maxRadarFileBytes = 4 << 20
+	maxHostFileBytes   = 8 << 20
+	maxRadarFileBytes  = 4 << 20
+	maxDetailFileBytes = 1 << 20
 )
 
 // Store is safe for concurrent use.
 type Store struct {
-	dir string
-	mu  sync.RWMutex
-	now func() time.Time
+	dir      string
+	mu       sync.RWMutex
+	now      func() time.Time
+	mediaCfg MediaConfig
+	media    mediaState
 }
 
-// New creates the data root plus hosts/ and radar/ subdirectories.
-func New(dir string) (*Store, error) {
+// New creates the data root plus hosts/, radar/, details/ and media/
+// subdirectories, then reconciles the media index with the blobs on disk.
+func New(dir string, mediaCfg MediaConfig) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("data dir is required")
 	}
-	for _, sub := range []string{"hosts", "radar"} {
+	for _, sub := range []string{"hosts", "radar", "details", filepath.Join("media", "objects")} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create %s dir: %w", sub, err)
 		}
 	}
-	return &Store{dir: dir, now: time.Now}, nil
+	s := &Store{dir: dir, now: time.Now, mediaCfg: mediaCfg.normalized()}
+	s.media.index = mediaIndex{Version: 1, Entries: map[string]mediaEntry{}}
+	if err := s.reconcileMediaLocked(); err != nil {
+		return nil, fmt.Errorf("reconcile media index: %w", err)
+	}
+	return s, nil
 }
 
 // Dir returns the configured data root.
@@ -91,21 +101,166 @@ func (s *Store) SaveHost(snap *model.HostSnapshot) (int, error) {
 	return len(data), nil
 }
 
-// DeleteHost removes a host snapshot. ErrNotFound means it never existed.
+// DeleteHost removes a host snapshot and its per-item detail directory.
+// ErrNotFound means neither existed.
 func (s *Store) DeleteHost(hostID string) error {
 	path, err := s.hostPath(hostID)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := os.Remove(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ErrNotFound
-		}
+	detailsDir, err := s.detailsDir(hostID)
+	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := false
+	if err := os.Remove(path); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		removed = true
+	}
+	if _, err := os.Stat(detailsDir); err == nil {
+		removed = true
+	}
+	if err := os.RemoveAll(detailsDir); err != nil {
+		return err
+	}
+	if !removed {
+		return ErrNotFound
+	}
 	return nil
+}
+
+// LoadHost reads one host snapshot by id.
+func (s *Store) LoadHost(hostID string) (*model.HostSnapshot, error) {
+	path, err := s.hostPath(hostID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	data, err := readLimited(path, maxHostFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var snap model.HostSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, fmt.Errorf("decode host %s: %w", hostID, err)
+	}
+	if snap.HostID != hostID {
+		return nil, fmt.Errorf("host snapshot id mismatch")
+	}
+	return &snap, nil
+}
+
+func (s *Store) detailsDir(hostID string) (string, error) {
+	if !model.ValidHostID(hostID) {
+		return "", fmt.Errorf("invalid host_id")
+	}
+	return filepath.Join(s.dir, "details", hostID), nil
+}
+
+func (s *Store) detailPath(hostID string, number int) (string, error) {
+	if number < 1 || number > 9999999999 {
+		return "", fmt.Errorf("invalid item number")
+	}
+	dir, err := s.detailsDir(hostID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, strconv.Itoa(number)+".json"), nil
+}
+
+// SaveItemDetail validates and atomically replaces one detail file.
+func (s *Store) SaveItemDetail(d *model.ItemDetail) (int, error) {
+	if err := model.ValidateItemDetail(d); err != nil {
+		return 0, err
+	}
+	model.NormalizeItemDetail(d)
+	path, err := s.detailPath(d.HostID, d.Number)
+	if err != nil {
+		return 0, err
+	}
+	data, err := json.Marshal(d)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return 0, err
+	}
+	if err := writeFileAtomic(path, data); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
+
+// ItemDetail reads one stored detail file. ErrNotFound means it is absent.
+func (s *Store) ItemDetail(hostID string, number int) (*model.ItemDetail, error) {
+	path, err := s.detailPath(hostID, number)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	data, err := readLimited(path, maxDetailFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var d model.ItemDetail
+	if err := json.Unmarshal(data, &d); err != nil {
+		return nil, fmt.Errorf("decode detail %s/%d: %w", hostID, number, err)
+	}
+	if d.HostID != hostID || d.Number != number {
+		return nil, fmt.Errorf("detail identity mismatch")
+	}
+	return &d, nil
+}
+
+// HostDetailVersions lists the stored detail version of every item on a host.
+func (s *Store) HostDetailVersions(hostID string) (map[string]int, error) {
+	dir, err := s.detailsDir(hostID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.detailVersionsLocked(dir)
+}
+
+func (s *Store) detailVersionsLocked(dir string) (map[string]int, error) {
+	out := map[string]int{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		var d model.ItemDetail
+		data, err := readLimited(filepath.Join(dir, e.Name()), maxDetailFileBytes)
+		if err != nil || json.Unmarshal(data, &d) != nil {
+			continue
+		}
+		if model.ValidHostID(d.HostID) && d.Number > 0 {
+			out[strconv.Itoa(d.Number)] = d.Version
+		}
+	}
+	return out, nil
 }
 
 // SaveRadar validates and atomically replaces radar/<week>.json.

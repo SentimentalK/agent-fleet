@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,7 +19,7 @@ import (
 func testServer(t *testing.T, token string) (*Server, *store.Store, time.Time) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
-	st, err := store.New(t.TempDir())
+	st, err := store.New(t.TempDir(), store.DefaultMediaConfig())
 	if err != nil {
 		t.Fatalf("store.New: %v", err)
 	}
@@ -353,8 +355,8 @@ func TestIngestValidationAndLimits(t *testing.T) {
 	}
 
 	rr = do(srv, http.MethodPut, "/api/ingest/hosts/workstation-a/items", requestOptions{token: "secret", body: mustJSON(t, valid)})
-	if rr.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("PUT ingest = %d, want 405", rr.Code)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("PUT ingest with bad path = %d, want 400", rr.Code)
 	}
 
 	rr = doJSON(t, srv, http.MethodDelete, "/api/ingest/hosts/workstation-a", "secret", nil)
@@ -597,7 +599,7 @@ func TestConfigAndStatus(t *testing.T) {
 
 func newUIServer(t *testing.T, ingestToken, uiToken string, required bool) *Server {
 	t.Helper()
-	st, err := store.New(t.TempDir())
+	st, err := store.New(t.TempDir(), store.DefaultMediaConfig())
 	if err != nil {
 		t.Fatalf("store.New: %v", err)
 	}
@@ -645,7 +647,7 @@ func loginJSON(srv *Server, token string, opts requestOptions) *httptest.Respons
 func TestUIAuthRequiredWithoutTokenFailsClosed(t *testing.T) {
 	srv := newUIServer(t, "ingest-secret", "", true)
 
-	for _, path := range []string{"/", "/login", "/styles.css", "/api/board", "/api/config", "/api/status", "/api/radar/latest"} {
+	for _, path := range []string{"/", "/login", "/styles.css", "/api/board", "/api/config", "/api/status", "/api/radar/latest", "/api/items/workstation-a/1", "/api/media/" + strings.Repeat("a", 64)} {
 		rr := doJSON(t, srv, http.MethodGet, path, "", nil)
 		if rr.Code != http.StatusServiceUnavailable {
 			t.Fatalf("GET %s = %d, want 503", path, rr.Code)
@@ -851,5 +853,452 @@ func TestUIIngestIgnoresUITokenAndSession(t *testing.T) {
 	rr = doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "ingest-secret", payload)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("ingest with ingest token = %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// ---------------------------------------------------------------- v2 detail/media
+
+func newServerWithMedia(t *testing.T, ingestToken, uiToken string, required bool, media store.MediaConfig) (*Server, *store.Store) {
+	t.Helper()
+	st, err := store.New(t.TempDir(), media)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	srv, err := New(Config{
+		Addr:           ":0",
+		DataDir:        st.Dir(),
+		IngestToken:    ingestToken,
+		OfflineSeconds: 600,
+		SiteTitle:      "Test Fleet",
+		Version:        "test-version",
+		UIToken:        uiToken,
+		UIAuthRequired: required,
+	}, st)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	return srv, st
+}
+
+func shaHex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func pngBytes(seed byte, extra int) []byte {
+	data := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	for i := 0; i < extra; i++ {
+		data = append(data, seed+byte(i%251))
+	}
+	return data
+}
+
+func jpegBytes(extra int) []byte {
+	data := []byte{0xff, 0xd8, 0xff, 0xe0}
+	for i := 0; i < extra; i++ {
+		data = append(data, byte(i))
+	}
+	return data
+}
+
+func webpBytes(extra int) []byte {
+	data := []byte("RIFF\x00\x00\x00\x00WEBP")
+	for i := 0; i < extra; i++ {
+		data = append(data, byte(i))
+	}
+	return data
+}
+
+func gifBytes(extra int) []byte {
+	data := []byte("GIF89a")
+	for i := 0; i < extra; i++ {
+		data = append(data, byte(i))
+	}
+	return data
+}
+
+func detailPayload(hostID string, number, version int, media ...model.MediaRef) model.ItemDetail {
+	return model.ItemDetail{
+		SchemaVersion: model.SchemaVersion,
+		HostID:        hostID,
+		UID:           "uid-" + strings.Repeat("x", 4),
+		Number:        number,
+		Version:       version,
+		FetchedAtUTC:  "2026-12-13T00:00:00Z",
+		References: []model.Reference{{
+			Kind: "github_pr", Label: "owner/repo#1", URL: "https://github.com/owner/repo/pull/1",
+		}},
+		Media: media,
+		Events: []model.ItemEvent{{
+			ID: "e1", Kind: "commented", ActorKind: "bot", ActorLabel: "Chief Of Staff",
+			At: stringPtr("2026-12-13T00:00:00Z"), Text: "## Delivery Report\n\n① goal\n② shipped",
+			Images: media,
+			Ask: &model.AskBlock{Context: "ctx", Questions: []model.AskQuestion{{
+				Prompt: "Ship it?", Options: []string{"Yes", "No"}, Recommended: intPtr(0),
+			}}},
+		}},
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestSafeNextPath(t *testing.T) {
+	cases := map[string]string{
+		"/":                           "/",
+		"/item/workstation-a/26":      "/item/workstation-a/26",
+		"https://evil.example":        "/",
+		"//evil.example":              "/",
+		"/\\evil":                     "/",
+		"/api/board":                  "/",
+		"/item/workstation-a/26?x=1":  "/",
+		"/item/workstation-a/0":       "/",
+		"/item/Workstation/26":        "/",
+		"/item/workstation-a/26\r\nX": "/",
+		"/item/workstation-a/26/":     "/",
+		"javascript:alert(1)":         "/",
+	}
+	for raw, want := range cases {
+		if got := safeNextPath(raw); got != want {
+			t.Errorf("safeNextPath(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestItemDeepLinkLoginFlow(t *testing.T) {
+	srv := newUIServer(t, "ingest-secret", "ui-secret", false)
+	path := "/item/workstation-a/26"
+
+	unauth := doJSON(t, srv, http.MethodGet, path, "", nil)
+	if unauth.Code != http.StatusOK {
+		t.Fatalf("unauth item page = %d", unauth.Code)
+	}
+	body := unauth.Body.String()
+	if !strings.Contains(body, `name="next" value="/item/workstation-a/26"`) {
+		t.Fatalf("login page missing next field: %s", body)
+	}
+	if strings.Contains(body, "Tasks Board") {
+		t.Fatal("unauthenticated item page must not leak the SPA")
+	}
+	assertNoBasicChallenge(t, unauth, "item login page")
+
+	bad := do(srv, http.MethodGet, "/item/workstation-a/026", requestOptions{})
+	if bad.Code != http.StatusNotFound {
+		t.Fatalf("invalid item number = %d, want 404", bad.Code)
+	}
+
+	form := do(srv, http.MethodPost, "/auth/login", requestOptions{
+		contentType: "application/x-www-form-urlencoded",
+		body:        []byte("token=ui-secret&next=%2Fitem%2Fworkstation-a%2F26"),
+	})
+	if form.Code != http.StatusSeeOther {
+		t.Fatalf("form login = %d: %s", form.Code, form.Body.String())
+	}
+	if loc := form.Header().Get("Location"); loc != path {
+		t.Fatalf("login Location = %q", loc)
+	}
+	cookie := responseCookie(t, form, sessionCookieName)
+
+	authed := do(srv, http.MethodGet, path, requestOptions{cookie: cookie})
+	if authed.Code != http.StatusOK || !strings.Contains(authed.Body.String(), "Tasks Board") {
+		t.Fatalf("authenticated item page = %d", authed.Code)
+	}
+}
+
+func TestUISessionRequiredForItemAndMediaAPI(t *testing.T) {
+	srv := newUIServer(t, "ingest-secret", "ui-secret", false)
+	data := pngBytes(1, 32)
+	for _, path := range []string{"/api/items/workstation-a/1", "/api/media/" + shaHex(data)} {
+		rr := doJSON(t, srv, http.MethodGet, path, "", nil)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s unauth = %d, want 401", path, rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), "Tasks Board") {
+			t.Fatalf("API 401 leaked SPA for %s", path)
+		}
+		assertNoBasicChallenge(t, rr, path)
+	}
+}
+
+func TestIngestDetailAuthAndPersistence(t *testing.T) {
+	detail := detailPayload("workstation-a", 26, 14)
+	path := "/api/ingest/hosts/workstation-a/items/26/detail"
+
+	disabled, _ := newServerWithMedia(t, "", "", false, store.DefaultMediaConfig())
+	if rr := doJSON(t, disabled, http.MethodPut, path, "anything", detail); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("detail without ingest token = %d, want 503", rr.Code)
+	}
+
+	srv, st := newServerWithMedia(t, "ingest-secret", "ui-secret", false, store.DefaultMediaConfig())
+	if rr := doJSON(t, srv, http.MethodPut, path, "", detail); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("detail without bearer = %d, want 401", rr.Code)
+	}
+	login := loginJSON(srv, "ui-secret", requestOptions{})
+	cookie := responseCookie(t, login, sessionCookieName)
+	rr := do(srv, http.MethodPut, path, requestOptions{
+		cookie: cookie, contentType: "application/json", body: mustJSON(t, detail),
+	})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("detail with UI cookie = %d, want 401", rr.Code)
+	}
+
+	rr = doJSON(t, srv, http.MethodPut, path, "ingest-secret", detail)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("detail push = %d: %s", rr.Code, rr.Body.String())
+	}
+	body := decode[map[string]any](t, rr)
+	if body["version"] != float64(14) || body["event_count"] != float64(1) {
+		t.Fatalf("detail response = %v", body)
+	}
+	stored, err := st.ItemDetail("workstation-a", 26)
+	if err != nil || stored.Version != 14 || len(stored.Events) != 1 {
+		t.Fatalf("stored detail = %+v err=%v", stored, err)
+	}
+	versions, err := st.HostDetailVersions("workstation-a")
+	if err != nil || versions["26"] != 14 {
+		t.Fatalf("versions = %v err=%v", versions, err)
+	}
+}
+
+func TestItemDetailMergeAndGracefulDegradation(t *testing.T) {
+	srv, _ := newServerWithMedia(t, "ingest-secret", "ui-secret", false, store.DefaultMediaConfig())
+	snap := hostPayload("workstation-a", time.Now().UTC().Format(time.RFC3339), sampleItem("a", 26, "done", false))
+	if rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "ingest-secret", snap); rr.Code != http.StatusOK {
+		t.Fatalf("host push = %d", rr.Code)
+	}
+	login := loginJSON(srv, "ui-secret", requestOptions{})
+	cookie := responseCookie(t, login, sessionCookieName)
+
+	rr := do(srv, http.MethodGet, "/api/items/workstation-a/26", requestOptions{cookie: cookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("item detail = %d: %s", rr.Code, rr.Body.String())
+	}
+	before := decode[model.ItemDetailResponse](t, rr)
+	if before.DetailAvailable || before.Detail != nil || before.Item.Number != 26 {
+		t.Fatalf("degraded response = %+v", before)
+	}
+
+	data := pngBytes(2, 32)
+	ref := model.MediaRef{SHA256: shaHex(data), Name: "shot.png", MIME: "image/png", Bytes: int64(len(data)), Available: true}
+	detail := detailPayload("workstation-a", 26, 2, ref)
+	if rr := doJSON(t, srv, http.MethodPut, "/api/ingest/hosts/workstation-a/items/26/detail", "ingest-secret", detail); rr.Code != http.StatusOK {
+		t.Fatalf("detail push = %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = do(srv, http.MethodGet, "/api/items/workstation-a/26", requestOptions{cookie: cookie})
+	after := decode[model.ItemDetailResponse](t, rr)
+	if !after.DetailAvailable || after.Detail == nil || after.Detail.Version != 2 {
+		t.Fatalf("merged response = %+v", after)
+	}
+	if after.Detail.Media[0].Available {
+		t.Fatal("unstored media must be marked unavailable")
+	}
+
+	snap2 := hostPayload("workstation-a", time.Now().UTC().Format(time.RFC3339), sampleItem("a", 27, "planned", false))
+	if rr := doJSON(t, srv, http.MethodPost, "/api/ingest/hosts/workstation-a/items", "ingest-secret", snap2); rr.Code != http.StatusOK {
+		t.Fatalf("host push 2 = %d", rr.Code)
+	}
+	rr = do(srv, http.MethodGet, "/api/items/workstation-a/26", requestOptions{cookie: cookie})
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("deleted item = %d, want 404", rr.Code)
+	}
+	if strings.Contains(rr.Body.String(), "Tasks Board") {
+		t.Fatal("404 must stay JSON")
+	}
+}
+
+func TestIngestMediaValidationAndAuth(t *testing.T) {
+	srv, _ := newServerWithMedia(t, "ingest-secret", "ui-secret", false, store.DefaultMediaConfig())
+	png := pngBytes(3, 64)
+	sha := shaHex(png)
+	path := "/api/ingest/media/" + sha
+
+	disabled, _ := newServerWithMedia(t, "", "", false, store.DefaultMediaConfig())
+	if rr := do(disabled, http.MethodPut, path, requestOptions{token: "x", contentType: "image/png", body: png}); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("media disabled = %d, want 503", rr.Code)
+	}
+	if rr := do(srv, http.MethodPut, path, requestOptions{contentType: "image/png", body: png}); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("media without bearer = %d, want 401", rr.Code)
+	}
+	login := loginJSON(srv, "ui-secret", requestOptions{})
+	cookie := responseCookie(t, login, sessionCookieName)
+	if rr := do(srv, http.MethodPut, path, requestOptions{cookie: cookie, contentType: "image/png", body: png}); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("media with UI cookie = %d, want 401", rr.Code)
+	}
+
+	for name, data := range map[string][]byte{
+		"png":  png,
+		"jpeg": jpegBytes(64),
+		"webp": webpBytes(64),
+		"gif":  gifBytes(64),
+	} {
+		digest := shaHex(data)
+		rr := do(srv, http.MethodPut, "/api/ingest/media/"+digest, requestOptions{
+			token: "ingest-secret", contentType: "image/png", body: data,
+			headers: map[string]string{"X-Media-Name": name + "-shot"},
+		})
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s upload = %d: %s", name, rr.Code, rr.Body.String())
+		}
+	}
+
+	for name, data := range map[string][]byte{
+		"svg":      []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+		"html":     []byte(`<html><script>alert(1)</script></html>`),
+		"fake png": []byte("PNG-not-really"),
+		"empty":    {},
+	} {
+		rr := do(srv, http.MethodPut, "/api/ingest/media/"+shaHex(data), requestOptions{
+			token: "ingest-secret", contentType: "image/png", body: data,
+		})
+		if rr.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("%s upload = %d, want 415", name, rr.Code)
+		}
+	}
+
+	wrong := shaHex(pngBytes(4, 32))
+	rr := do(srv, http.MethodPut, "/api/ingest/media/"+wrong, requestOptions{
+		token: "ingest-secret", contentType: "image/png", body: png,
+	})
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "sha256_mismatch") {
+		t.Fatalf("sha mismatch = %d: %s", rr.Code, rr.Body.String())
+	}
+	traversal := do(srv, http.MethodPut, "/api/ingest/media/../evil", requestOptions{token: "ingest-secret", contentType: "image/png", body: png})
+	if traversal.Code != http.StatusBadRequest {
+		t.Fatalf("path traversal = %d, want 400", traversal.Code)
+	}
+
+	dedup := do(srv, http.MethodPut, path, requestOptions{token: "ingest-secret", contentType: "image/png", body: png})
+	if dedup.Code != http.StatusOK {
+		t.Fatalf("dedup = %d", dedup.Code)
+	}
+	body := decode[map[string]any](t, dedup)
+	if body["deduplicated"] != true {
+		t.Fatalf("dedup body = %v", body)
+	}
+}
+
+func TestIngestMediaOversizedAndQuotaModes(t *testing.T) {
+	small := store.MediaConfig{QuotaBytes: 1700, MaxFileBytes: 64 << 10, EvictionPolicy: store.MediaPolicyReject}
+	srv, _ := newServerWithMedia(t, "ingest-secret", "", false, small)
+	huge := pngBytes(5, (64<<10)+1)
+	rr := do(srv, http.MethodPut, "/api/ingest/media/"+shaHex(huge), requestOptions{token: "ingest-secret", contentType: "image/png", body: huge})
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized = %d, want 413", rr.Code)
+	}
+
+	a := pngBytes(6, 900)
+	b := pngBytes(7, 900)
+	if rr := do(srv, http.MethodPut, "/api/ingest/media/"+shaHex(a), requestOptions{token: "ingest-secret", contentType: "image/png", body: a}); rr.Code != http.StatusOK {
+		t.Fatalf("first upload = %d", rr.Code)
+	}
+	rr = do(srv, http.MethodPut, "/api/ingest/media/"+shaHex(b), requestOptions{token: "ingest-secret", contentType: "image/png", body: b})
+	if rr.Code != http.StatusInsufficientStorage || !strings.Contains(rr.Body.String(), "media_quota_exceeded") {
+		t.Fatalf("reject mode = %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(t, srv, http.MethodGet, "/metrics", "", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("metrics without auth = %d", rr.Code)
+	}
+	metrics := do(srv, http.MethodGet, "/metrics", requestOptions{token: "ingest-secret"})
+	if metrics.Code != http.StatusOK || !strings.Contains(metrics.Body.String(), "fleet_board_media_quota_rejections_total 1") {
+		t.Fatalf("metrics = %d: %s", metrics.Code, metrics.Body.String())
+	}
+
+	evictCfg := store.MediaConfig{QuotaBytes: 2048, MaxFileBytes: 64 << 10, EvictionPolicy: store.MediaPolicyEvict}
+	evictSrv, _ := newServerWithMedia(t, "ingest-secret", "", false, evictCfg)
+	c := pngBytes(8, 900)
+	d := pngBytes(9, 900)
+	e := pngBytes(10, 900)
+	for _, data := range [][]byte{c, d, e} {
+		rr := do(evictSrv, http.MethodPut, "/api/ingest/media/"+shaHex(data), requestOptions{token: "ingest-secret", contentType: "image/png", body: data})
+		if rr.Code != http.StatusOK {
+			t.Fatalf("evict upload = %d: %s", rr.Code, rr.Body.String())
+		}
+	}
+	evictMetrics := do(evictSrv, http.MethodGet, "/metrics", requestOptions{token: "ingest-secret"})
+	if !strings.Contains(evictMetrics.Body.String(), "fleet_board_media_evictions_total 1") {
+		t.Fatalf("eviction metrics = %s", evictMetrics.Body.String())
+	}
+}
+
+func TestMediaGetHeadersAnd304(t *testing.T) {
+	srv, _ := newServerWithMedia(t, "ingest-secret", "ui-secret", false, store.DefaultMediaConfig())
+	data := pngBytes(11, 128)
+	sha := shaHex(data)
+	if rr := do(srv, http.MethodPut, "/api/ingest/media/"+sha, requestOptions{
+		token: "ingest-secret", contentType: "image/png", body: data,
+		headers: map[string]string{"X-Media-Name": `evil";.png`},
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("upload = %d", rr.Code)
+	}
+	login := loginJSON(srv, "ui-secret", requestOptions{})
+	cookie := responseCookie(t, login, sessionCookieName)
+
+	rr := do(srv, http.MethodGet, "/api/media/"+sha, requestOptions{cookie: cookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("media get = %d: %s", rr.Code, rr.Body.String())
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "private, max-age=86400, immutable" {
+		t.Fatalf("Cache-Control = %q", got)
+	}
+	if got := rr.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("nosniff = %q", got)
+	}
+	if got := rr.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+		t.Fatalf("media CSP = %q", got)
+	}
+	if got := rr.Header().Get("ETag"); got != `"`+sha+`"` {
+		t.Fatalf("ETag = %q", got)
+	}
+	if got := rr.Header().Get("Content-Disposition"); !strings.Contains(got, "inline; filename=") || strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("Content-Disposition = %q", got)
+	}
+
+	notModified := do(srv, http.MethodGet, "/api/media/"+sha, requestOptions{
+		cookie: cookie, headers: map[string]string{"If-None-Match": `"` + sha + `"`},
+	})
+	if notModified.Code != http.StatusNotModified {
+		t.Fatalf("304 = %d", notModified.Code)
+	}
+	if rr := do(srv, http.MethodGet, "/api/media/not-a-sha", requestOptions{cookie: cookie}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid sha = %d", rr.Code)
+	}
+	if rr := do(srv, http.MethodGet, "/api/media/"+shaHex(pngBytes(12, 8)), requestOptions{cookie: cookie}); rr.Code != http.StatusNotFound {
+		t.Fatalf("missing media = %d", rr.Code)
+	}
+}
+
+func TestMediaCheckAndMetrics(t *testing.T) {
+	srv, _ := newServerWithMedia(t, "ingest-secret", "ui-secret", false, store.DefaultMediaConfig())
+	data := pngBytes(13, 64)
+	sha := shaHex(data)
+	if rr := do(srv, http.MethodPut, "/api/ingest/media/"+sha, requestOptions{token: "ingest-secret", contentType: "image/png", body: data}); rr.Code != http.StatusOK {
+		t.Fatalf("upload = %d", rr.Code)
+	}
+	missingSha := shaHex(pngBytes(14, 64))
+	rr := doJSON(t, srv, http.MethodPost, "/api/ingest/media/check", "ingest-secret", map[string]any{
+		"hashes": []string{sha, missingSha},
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("check = %d: %s", rr.Code, rr.Body.String())
+	}
+	body := decode[map[string]any](t, rr)
+	missing, _ := body["missing"].([]any)
+	if len(missing) != 1 || missing[0] != missingSha || body["existing_count"] != float64(1) {
+		t.Fatalf("check body = %v", body)
+	}
+
+	if rr := doJSON(t, srv, http.MethodPost, "/api/ingest/media/check", "", map[string]any{"hashes": []string{sha}}); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("check unauth = %d", rr.Code)
+	}
+	login := loginJSON(srv, "ui-secret", requestOptions{})
+	cookie := responseCookie(t, login, sessionCookieName)
+	if rr := do(srv, http.MethodGet, "/metrics", requestOptions{cookie: cookie}); rr.Code != http.StatusOK {
+		t.Fatalf("metrics cookie = %d", rr.Code)
+	}
+	metrics := do(srv, http.MethodGet, "/metrics", requestOptions{cookie: cookie})
+	text := metrics.Body.String()
+	for _, want := range []string{"fleet_board_media_bytes", "fleet_board_media_count", "fleet_board_media_quota_bytes"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("metrics missing %s: %s", want, text)
+		}
 	}
 }

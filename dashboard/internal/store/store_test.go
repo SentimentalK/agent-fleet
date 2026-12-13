@@ -59,7 +59,7 @@ func ago(now time.Time, seconds int) string {
 
 func newTestStore(t *testing.T, now time.Time) *Store {
 	t.Helper()
-	st, err := New(t.TempDir())
+	st, err := New(t.TempDir(), DefaultMediaConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

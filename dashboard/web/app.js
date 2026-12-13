@@ -18,10 +18,15 @@ const TIER_LABELS = {
   local: "Local",
 };
 
+const BOARD_STATE_KEY = "fleet_board_state_v2";
+const ITEM_PATH_RE = /^\/item\/([a-z0-9][a-z0-9_-]{0,31})\/([1-9][0-9]{0,9})$/;
+
 const state = {
+  view: "board",
   tab: "board",
   config: null,
   board: null,
+  boardLoaded: false,
   radarWeeks: [],
   radarWeek: "latest",
   radar: null,
@@ -31,7 +36,15 @@ const state = {
   doneExpanded: false,
   radarFilters: { tier: "all", privacy: "all", search: "", sortKey: "tier", sortDir: 1 },
   expandedModels: new Set(),
-  selectedCard: null,
+  item: null,
+  itemError: null,
+  itemLoading: false,
+  itemHost: "",
+  itemNumber: 0,
+  timelineFilter: "all",
+  timelineOrder: "asc",
+  gallery: [],
+  lightboxIndex: 0,
   refreshTimer: null,
 };
 
@@ -137,7 +150,9 @@ async function fetchJSON(path) {
     cache: "no-store",
   });
   if (resp.status === 401) {
-    window.location.assign("/login");
+    const next = window.location.pathname + window.location.search;
+    const safeNext = next === "/" || ITEM_PATH_RE.test(window.location.pathname) ? next : "/";
+    window.location.assign("/login?next=" + encodeURIComponent(safeNext));
     throw new Error("HTTP 401: sign in required");
   }
   if (!resp.ok) {
@@ -184,6 +199,7 @@ async function loadConfig() {
 
 async function loadBoard() {
   state.board = await fetchJSON("/api/board");
+  state.boardLoaded = true;
 }
 
 async function loadRadarWeeks() {
@@ -224,6 +240,10 @@ async function loadRadar(week) {
 
 async function refresh() {
   try {
+    if (state.view === "item") {
+      await loadItem(state.itemHost, state.itemNumber);
+      return;
+    }
     await Promise.all([loadConfig(), loadBoard()]);
     if (state.tab === "radar") {
       await loadRadarWeeks();
@@ -398,16 +418,13 @@ function visibleItemsForStatus(status) {
 }
 
 function renderCard(item) {
-  const card = h("article", "card card--" + item.effective_activity_state);
-  card.tabIndex = 0;
-  card.setAttribute("role", "button");
+  const card = h("a", "card card-link card--" + item.effective_activity_state);
+  card.href = "/item/" + encodeURIComponent(item.host_id) + "/" + item.number;
   card.setAttribute("aria-label", item.title + " on " + (item.host_label || item.host_id));
-  card.addEventListener("click", () => openDrawer(item));
-  card.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      openDrawer(item);
-    }
+  card.addEventListener("click", (event) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigateToItem(item.host_id, item.number);
   });
 
   const head = h("div", "card-head");
@@ -450,6 +467,7 @@ function renderCard(item) {
 
 function renderColumn(status) {
   const column = h("section", "column column--" + status);
+  column.dataset.status = status;
   if (status === state.mobileStatus) column.classList.add("is-mobile-active");
 
   const items = visibleItemsForStatus(status);
@@ -514,13 +532,7 @@ function renderBoard() {
   boardEmpty.hidden = anyVisible || !state.board;
 }
 
-/* ---------- detail drawer ---------- */
-
-function drawerSection(title) {
-  const section = h("section", "drawer-section");
-  section.appendChild(h("h3", "", title));
-  return section;
-}
+/* ---------- standalone item page ---------- */
 
 function metaRow(label, value) {
   const row = h("div", "meta-row");
@@ -529,139 +541,655 @@ function metaRow(label, value) {
   return row;
 }
 
-function openDrawer(item) {
-  state.selectedCard = item;
-  const drawer = document.getElementById("drawer");
-  clear(drawer);
+function markdownNode(text, className) {
+  const wrap = h("div", className || "md");
+  if (window.FleetMarkdown) {
+    wrap.appendChild(window.FleetMarkdown.render(text || ""));
+  } else {
+    wrap.textContent = text || "";
+  }
+  return wrap;
+}
 
-  const head = h("div", "drawer-head");
-  const titleWrap = h("div", "drawer-title-wrap");
-  const badges = h("div", "drawer-badges");
-  badges.appendChild(hostBadge(item));
+function itemSection(className, title, subtitle) {
+  const section = h("section", "item-card " + (className || ""));
+  if (title) {
+    const head = h("div", "item-card-head");
+    head.appendChild(h("h2", "item-card-title", title));
+    if (subtitle) head.appendChild(h("span", "muted small", subtitle));
+    section.appendChild(head);
+  }
+  return section;
+}
+
+function navigateToItem(host, number) {
+  saveBoardState();
+  window.history.pushState({ view: "item" }, "", "/item/" + encodeURIComponent(host) + "/" + number);
+  showItemView(host, number);
+}
+
+function copyItemLink() {
+  const url = window.location.origin + window.location.pathname;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(
+      () => toast("Link copied"),
+      () => toast("Copy failed — select the address bar"),
+    );
+  } else {
+    toast("Copy failed — select the address bar");
+  }
+}
+
+function backToBoard() {
+  window.history.pushState({ view: "board" }, "", "/");
+  showBoardView();
+}
+
+function showItemView(host, number) {
+  state.view = "item";
+  state.itemHost = host;
+  state.itemNumber = number;
+  document.getElementById("view-board").hidden = true;
+  document.getElementById("view-radar").hidden = true;
+  document.getElementById("view-item").hidden = false;
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.classList.remove("is-active");
+    btn.removeAttribute("aria-current");
+  });
+  loadItem(host, number);
+}
+
+async function loadItem(host, number) {
+  state.itemLoading = true;
+  state.itemError = null;
+  state.item = null;
+  state.gallery = [];
+  renderItem();
+  try {
+    if (!state.config) await loadConfig();
+    const payload = await fetchJSON("/api/items/" + encodeURIComponent(host) + "/" + number);
+    state.item = payload;
+    state.gallery = ((payload.detail && payload.detail.media) || []).filter((m) => m.available && m.sha256);
+    document.title = "#" + number + " · " + payload.item.title;
+  } catch (err) {
+    if (String(err.message).indexOf("HTTP 404") === 0) {
+      state.itemError = "not_found";
+      document.title = "Item not found · Fleet Board";
+    } else {
+      state.itemError = String(err.message);
+      toast("Item load failed: " + err.message);
+    }
+  } finally {
+    state.itemLoading = false;
+    renderItem();
+  }
+}
+
+function renderItem() {
+  const root = document.getElementById("item-root");
+  clear(root);
+
+  if (state.itemLoading) {
+    root.appendChild(h("p", "empty-state", "Loading ticket…"));
+    return;
+  }
+  if (state.itemError || !state.item) {
+    const missing = h("div", "item-not-found");
+    missing.appendChild(h("h1", "item-title", state.itemError === "not_found" ? "Item not found" : "Unable to load item"));
+    missing.appendChild(h("p", "muted", state.itemError === "not_found"
+      ? "This ticket is not present on that host, or it was removed."
+      : "The detail request failed. Try again from the board."));
+    missing.appendChild(button("← Back to Board", "button primary", backToBoard));
+    root.appendChild(missing);
+    return;
+  }
+
+  const payload = state.item;
+  const item = payload.item || {};
+  const detail = payload.detail || null;
+  const summary = document.getElementById("host-summary");
+  if (summary) {
+    clear(summary);
+    const online = item.host_online_state === "online";
+    summary.appendChild(h("span", "status-dot " + (online ? "is-online" : "is-warn"), "●"));
+    summary.appendChild(document.createTextNode(" " + (item.host_label || item.host_id) + (online ? " · Online" : " · Offline")));
+  }
+  const report = detail ? detail.delivery_report : null;
+  const fallbackReport = !report ? completionFallback(item) : null;
+
+  const breadcrumb = h("div", "item-breadcrumb");
+  breadcrumb.appendChild(button("← Back to Board", "link-button breadcrumb-back", backToBoard));
+  const crumbActions = h("div", "breadcrumb-actions");
+  crumbActions.appendChild(button("Copy link", "button ghost small-button", copyItemLink));
+  crumbActions.appendChild(h("span", "muted small", "Synced " + fmtRelative(item.host_synced_at_utc)));
+  breadcrumb.appendChild(crumbActions);
+  root.appendChild(breadcrumb);
+
+  root.appendChild(renderHero(item, detail));
+
+  const attention = renderAttention(item);
+  if (attention) root.appendChild(attention);
+
+  const layout = h("div", "item-layout");
+  const main = h("div", "item-main");
+  const sidebar = h("aside", "item-sidebar", "");
+
+  const pinned = report || fallbackReport;
+  if (pinned) main.appendChild(renderDeliveryReport(pinned));
+  if (detail && (detail.media || []).length) main.appendChild(renderGallery(detail.media));
+  main.appendChild(renderGoal(item));
+  main.appendChild(renderTimeline(item, detail));
+  if (!detail) {
+    const degraded = h("p", "note note--warning degraded-note", "Detailed timeline not yet synced from this host.");
+    main.appendChild(degraded);
+  }
+
+  sidebar.appendChild(renderWorkers(item, detail));
+  sidebar.appendChild(renderReferences(item, detail));
+  sidebar.appendChild(renderMetadata(item, detail));
+
+  layout.appendChild(main);
+  layout.appendChild(sidebar);
+  root.appendChild(layout);
+}
+
+function renderHero(item, detail) {
+  const hero = h("header", "item-hero item-card");
+  const badges = h("div", "item-badges");
   badges.appendChild(h("span", "chip chip--status chip--" + item.status, STATUS_LABELS[item.status] || item.status));
   badges.appendChild(h("span", "card-number", "#" + item.number));
-  titleWrap.appendChild(badges);
-  titleWrap.appendChild(h("h2", "drawer-title", item.title));
-  head.appendChild(titleWrap);
-  head.appendChild(button("×", "icon-button", closeDrawer));
-  drawer.appendChild(head);
+  badges.appendChild(hostBadge(item));
+  badges.appendChild(activityBadge(item));
+  for (const project of item.projects || []) {
+    badges.appendChild(h("span", "chip chip--project", project));
+  }
+  hero.appendChild(badges);
+  hero.appendChild(h("h1", "item-title", item.title || "Untitled item"));
 
-  const activity = h("div", "drawer-activity");
-  activity.appendChild(activityBadge(item));
-  activity.appendChild(h("span", "muted", "Synced " + fmtRelative(item.host_synced_at_utc) + " · " + fmtLocal(item.host_synced_at_utc)));
-  drawer.appendChild(activity);
+  const parts = [];
+  if (item.created_at) parts.push("Created " + fmtLocal(item.created_at));
+  if (item.updated_at) parts.push("Updated " + fmtRelative(item.updated_at));
+  if (item.closed_at) parts.push("Closed " + fmtLocal(item.closed_at));
+  parts.push("v" + (detail ? detail.version : item.version || 0));
+  if (detail) parts.push((detail.events || []).length + " events");
+  if (detail) parts.push((detail.media || []).filter((m) => m.available).length + " screenshots");
+  hero.appendChild(h("p", "item-meta muted", parts.join(" · ")));
+  return hero;
+}
 
-  const meta = h("div", "drawer-meta");
+function renderAttention(item) {
+  let kind = "";
+  let title = "";
+  let body = "";
+  if (item.question && (item.status === "needs_you" || item.status === "waiting")) {
+    kind = "is-question";
+    title = "Needs Your Decision";
+    body = item.question;
+  } else if (item.effective_activity_state === "stale_working") {
+    kind = "is-stale";
+    title = "Stale Working";
+    body = "The worker was last seen running before this host stopped syncing. Treat it as stale, not live.";
+  } else if (item.wait_note) {
+    kind = "is-waiting";
+    title = "Waiting On";
+    body = item.wait_note;
+  }
+  if (!title) return null;
+  const banner = h("div", "attention-banner " + kind);
+  banner.appendChild(h("strong", "", title));
+  banner.appendChild(h("p", "", body));
+  return banner;
+}
+
+function completionFallback(item) {
+  if (item.status !== "done") return null;
+  if (item.close_note) {
+    return { source: "close_note", body: item.close_note, author_label: "Owner", at: item.closed_at, images: [] };
+  }
+  const dispatches = (item.links || [])
+    .filter((link) => link.kind === "dispatch" && link.report_body)
+    .sort((a, b) => String(b.settled_at || "").localeCompare(String(a.settled_at || "")));
+  if (dispatches.length) {
+    const link = dispatches[0];
+    return {
+      source: "dispatch_report",
+      body: link.report_body,
+      author_label: link.agent || link.title || "Worker",
+      at: link.settled_at,
+      images: [],
+    };
+  }
+  return null;
+}
+
+function renderDeliveryReport(report) {
+  const card = itemSection("delivery-report", "", "");
+  const head = h("div", "delivery-head");
+  head.appendChild(h("span", "delivery-tag", report.source === "comment" ? "Delivery Report" : "Completion Summary"));
+  head.appendChild(h("span", "muted small", (report.author_label || "Unknown") + (report.at ? " · " + fmtLocal(report.at) : "")));
+  card.appendChild(head);
+  card.appendChild(markdownNode(report.body || "", "md delivery-body"));
+  if (report.images && report.images.length) {
+    card.appendChild(renderThumbRow(report.images));
+  }
+  return card;
+}
+
+function renderThumbRow(refs) {
+  const row = h("div", "thumb-row");
+  for (const ref of refs) {
+    if (!ref.available || !ref.sha256) {
+      row.appendChild(h("span", "thumb-missing small muted", "Screenshot unavailable · " + (ref.name || "attachment")));
+      continue;
+    }
+    const btn = h("button", "thumb-button");
+    btn.type = "button";
+    btn.setAttribute("aria-label", "Open screenshot " + (ref.name || ""));
+    const img = h("img", "thumb-image");
+    img.src = "/api/media/" + encodeURIComponent(ref.sha256);
+    img.alt = ref.name || "screenshot";
+    img.loading = "lazy";
+    btn.appendChild(img);
+    btn.addEventListener("click", () => openLightboxBySha(ref.sha256));
+    row.appendChild(btn);
+  }
+  return row;
+}
+
+function renderGallery(media) {
+  const card = itemSection("gallery-card", "Evidence Screenshots", media.filter((m) => m.available).length + " available");
+  const grid = h("div", "gallery-grid");
+  for (const ref of media) {
+    if (!ref.available || !ref.sha256) {
+      const missing = h("div", "gallery-tile gallery-tile--missing");
+      missing.appendChild(h("span", "gallery-missing-icon", "—"));
+      missing.appendChild(h("span", "small muted", "Screenshot unavailable · " + (ref.name || "attachment")));
+      grid.appendChild(missing);
+      continue;
+    }
+    const btn = h("button", "gallery-tile");
+    btn.type = "button";
+    btn.setAttribute("aria-label", "Open screenshot " + (ref.name || ""));
+    const img = h("img", "gallery-image");
+    img.src = "/api/media/" + encodeURIComponent(ref.sha256);
+    img.alt = ref.name || "screenshot";
+    img.loading = "lazy";
+    img.addEventListener("error", () => {
+      img.remove();
+      btn.appendChild(h("span", "gallery-missing-icon", "—"));
+      btn.appendChild(h("span", "small muted", "Screenshot unavailable · " + (ref.name || "")));
+    });
+    btn.appendChild(img);
+    btn.appendChild(h("span", "gallery-caption", ref.name || "screenshot"));
+    btn.addEventListener("click", () => openLightboxBySha(ref.sha256));
+    grid.appendChild(btn);
+  }
+  card.appendChild(grid);
+  return card;
+}
+
+function renderGoal(item) {
+  const card = itemSection("goal-card", "Original Goal & Done Means", "");
+  if (item.description) {
+    card.appendChild(h("h3", "subhead", "Goal / Description"));
+    card.appendChild(markdownNode(item.description));
+  }
+  if (item.done_means) {
+    card.appendChild(h("h3", "subhead", "Done Means / Oracle"));
+    card.appendChild(markdownNode(item.done_means));
+  }
+  if (!item.description && !item.done_means) {
+    card.appendChild(h("p", "muted", "No goal text was published for this ticket."));
+  }
+  return card;
+}
+
+function eventTime(ev) {
+  return parseDate(ev.at);
+}
+
+function renderTimeline(item, detail) {
+  const card = itemSection("timeline-card", "Activity & Approval Timeline", "");
+  const toolbar = h("div", "timeline-toolbar");
+  const filters = [
+    ["all", "All"],
+    ["talk", "Comments & Q&A"],
+    ["system", "Status & Links"],
+  ];
+  for (const [value, label] of filters) {
+    toolbar.appendChild(button(label, "chip chip--filter" + (state.timelineFilter === value ? " is-active" : ""), () => {
+      state.timelineFilter = value;
+      renderItem();
+    }));
+  }
+  toolbar.appendChild(button(state.timelineOrder === "asc" ? "Oldest → Newest" : "Newest → Oldest", "button ghost small-button", () => {
+    state.timelineOrder = state.timelineOrder === "asc" ? "desc" : "asc";
+    renderItem();
+  }));
+  card.appendChild(toolbar);
+
+  let events = detail ? (detail.events || []).slice() : [];
+  if (!detail) {
+    events = (item.recent_comments || []).map((comment, index) => ({
+      id: "comment-" + index,
+      kind: "commented",
+      actor_kind: "unknown",
+      actor_label: comment.author || "unknown",
+      at: comment.created_at,
+      text: comment.body,
+      images: [],
+    }));
+  }
+  events = events.filter((ev) => {
+    if (state.timelineFilter === "all") return true;
+    const talk = ev.kind === "commented";
+    return state.timelineFilter === "talk" ? talk : !talk;
+  });
+  if (state.timelineOrder === "asc") {
+    events.sort((a, b) => {
+      const at = eventTime(a);
+      const bt = eventTime(b);
+      if (at && bt && at.getTime() !== bt.getTime()) return at.getTime() - bt.getTime();
+      return String(a.id || "").localeCompare(String(b.id || ""), undefined, { numeric: true });
+    });
+  } else {
+    events.reverse();
+  }
+
+  if (!events.length) {
+    card.appendChild(h("p", "muted", "No activity matches this filter."));
+    return card;
+  }
+
+  const pinnedId = detail && detail.delivery_report ? detail.delivery_report.event_id : "";
+  const answers = {};
+  for (const ev of (detail ? detail.events || [] : [])) {
+    if (ev.answers_id) answers[ev.answers_id] = ev;
+  }
+  for (const ev of events) {
+    card.appendChild(renderEvent(ev, pinnedId, answers));
+  }
+  return card;
+}
+
+function renderEvent(ev, pinnedId, answers) {
+  if (ev.ask) return renderAskEvent(ev, pinnedId, answers);
+  if (ev.answers_id) return renderAnswerEvent(ev, pinnedId);
+  if (ev.kind === "status") return renderStatusEvent(ev);
+  if (ev.kind === "linked") return renderLinkedEvent(ev);
+  if (ev.kind === "made") return renderGenericEvent(ev, "Item created");
+  if (ev.kind === "wait_ended") return renderGenericEvent(ev, "Wait ended");
+  return renderCommentEvent(ev, pinnedId);
+}
+
+function renderCommentEvent(ev, pinnedId) {
+  const entry = h("article", "event event--comment");
+  const head = h("div", "event-head");
+  head.appendChild(h("span", "event-actor", ev.actor_label || "Unknown"));
+  if (pinnedId && ev.id === pinnedId) head.appendChild(h("span", "chip chip--pinned", "Pinned above"));
+  if (ev.at) head.appendChild(h("span", "event-time muted small", fmtLocal(ev.at)));
+  entry.appendChild(head);
+  if (ev.text) entry.appendChild(markdownNode(ev.text, "md event-body"));
+  if (ev.images && ev.images.length) entry.appendChild(renderThumbRow(ev.images));
+  return entry;
+}
+
+function renderAskEvent(ev, pinnedId, answers) {
+  const entry = h("article", "event event--ask");
+  const head = h("div", "event-head");
+  head.appendChild(h("span", "event-actor", ev.actor_label || "Unknown"));
+  head.appendChild(h("span", "chip chip--ask", "Approval Request"));
+  if (pinnedId && ev.id === pinnedId) head.appendChild(h("span", "chip chip--pinned", "Pinned above"));
+  if (ev.at) head.appendChild(h("span", "event-time muted small", fmtLocal(ev.at)));
+  entry.appendChild(head);
+  if (ev.ask.context) entry.appendChild(markdownNode(ev.ask.context, "md event-body"));
+  const list = h("ol", "ask-questions");
+  for (const question of ev.ask.questions || []) {
+    const li = h("li", "ask-question");
+    li.appendChild(h("p", "ask-prompt", question.prompt || ""));
+    const options = h("ul", "ask-options");
+    (question.options || []).forEach((option, index) => {
+      const opt = h("li", "ask-option");
+      if (typeof question.recommended === "number" && question.recommended === index) {
+        opt.classList.add("is-recommended");
+        opt.appendChild(h("span", "chip chip--recommended", "Recommended"));
+      }
+      opt.appendChild(document.createTextNode(option));
+      options.appendChild(opt);
+    });
+    li.appendChild(options);
+    const answer = answers[ev.id];
+    if (answer) {
+      li.appendChild(h("p", "ask-answer", "Answer: " + (answer.text || "recorded")));
+    }
+    list.appendChild(li);
+  }
+  entry.appendChild(list);
+  return entry;
+}
+
+function renderAnswerEvent(ev, pinnedId) {
+  const entry = h("article", "event event--answer");
+  const head = h("div", "event-head");
+  head.appendChild(h("span", "event-actor", ev.actor_label || "Owner"));
+  head.appendChild(h("span", "chip chip--answer", "Owner Decision"));
+  if (pinnedId && ev.id === pinnedId) head.appendChild(h("span", "chip chip--pinned", "Pinned above"));
+  if (ev.at) head.appendChild(h("span", "event-time muted small", fmtLocal(ev.at)));
+  entry.appendChild(head);
+  if (ev.text) entry.appendChild(markdownNode(ev.text, "md event-body"));
+  if (ev.skipped && ev.skipped.length) {
+    const skipped = h("ul", "skipped-answers");
+    for (const text of ev.skipped) skipped.appendChild(h("li", "", "Skipped: " + text));
+    entry.appendChild(skipped);
+  }
+  return entry;
+}
+
+function renderStatusEvent(ev) {
+  const entry = h("article", "event event--status");
+  const line = h("div", "status-line");
+  line.appendChild(h("span", "event-actor", ev.actor_label || "Orca"));
+  line.appendChild(h("span", "chip chip--kind", "Status"));
+  if (ev.status_from || ev.status_to) {
+    line.appendChild(h("span", "status-transition", (STATUS_LABELS[ev.status_from] || ev.status_from || "?") + " → " + (STATUS_LABELS[ev.status_to] || ev.status_to || "?")));
+  }
+  if (ev.cause) line.appendChild(h("span", "muted small", "cause: " + ev.cause));
+  if (ev.at) line.appendChild(h("span", "event-time muted small", fmtLocal(ev.at)));
+  entry.appendChild(line);
+  if (ev.text) entry.appendChild(markdownNode(ev.text, "md event-note"));
+  return entry;
+}
+
+function renderLinkedEvent(ev) {
+  const entry = h("article", "event event--linked");
+  const head = h("div", "event-head");
+  head.appendChild(h("span", "event-actor", ev.actor_label || "Orca"));
+  head.appendChild(h("span", "chip chip--kind", "Linked"));
+  if (ev.at) head.appendChild(h("span", "event-time muted small", fmtLocal(ev.at)));
+  entry.appendChild(head);
+  const list = h("div", "linked-pills");
+  for (const link of ev.links || []) list.appendChild(h("span", "chip chip--link", link));
+  if (ev.text) entry.appendChild(markdownNode(ev.text, "md event-note"));
+  entry.appendChild(list);
+  return entry;
+}
+
+function renderGenericEvent(ev, fallbackLabel) {
+  const entry = h("article", "event event--generic");
+  const head = h("div", "event-head");
+  head.appendChild(h("span", "event-actor", ev.actor_label || "Orca"));
+  head.appendChild(h("span", "chip chip--kind", ev.kind === "wait_ended" ? "Wait" : "Event"));
+  if (ev.at) head.appendChild(h("span", "event-time muted small", fmtLocal(ev.at)));
+  entry.appendChild(head);
+  const text = ev.text || fallbackLabel;
+  if (text) entry.appendChild(markdownNode(text, "md event-note"));
+  return entry;
+}
+
+function renderWorkers(item, detail) {
+  const card = itemSection("workers-card", "Live & Linked Workers", "");
+  const workers = (item.live_activity && item.live_activity.active_workers) || [];
+  if (workers.length) {
+    const list = h("ul", "worker-list");
+    for (const worker of workers) {
+      const li = h("li", "worker worker--live");
+      li.appendChild(h("span", "mono", worker.dispatch_id || "unknown"));
+      li.appendChild(h("span", "muted small", (worker.agent || "unknown agent") + " · " + (worker.host || "unknown host")));
+      if (worker.started_at) li.appendChild(h("span", "muted small", "started " + fmtLocal(worker.started_at)));
+      list.appendChild(li);
+    }
+    card.appendChild(list);
+  } else {
+    card.appendChild(h("p", "muted", "No live worker attached."));
+  }
+  const dispatches = (item.links || []).filter((link) => link.kind === "dispatch" && link.report_body);
+  for (const link of dispatches) {
+    const details = document.createElement("details");
+    details.className = "worker-report";
+    details.appendChild(h("summary", "", link.report_subject || link.title || "Worker report"));
+    details.appendChild(markdownNode(link.report_body, "md report-body-md"));
+    if (link.settled_at) details.appendChild(h("p", "muted small", "Settled " + fmtLocal(link.settled_at)));
+    card.appendChild(details);
+  }
+  return card;
+}
+
+function classifyUrl(url, hint) {
+  const label = hint || url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.host === "github.com") {
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length >= 4 && parts[2] === "pull") {
+        return { kind: "github_pr", label: parts[0] + "/" + parts[1] + "#" + parts[3], url: parsed.href };
+      }
+      if (parts.length >= 4 && parts[2] === "commit") {
+        return { kind: "github_commit", label: parts[0] + "/" + parts[1] + "@" + parts[3].slice(0, 7), url: parsed.href };
+      }
+      if (parts.length >= 5 && parts[2] === "releases" && parts[3] === "tag") {
+        return { kind: "github_tag", label: parts[0] + "/" + parts[1] + "@" + parts.slice(4).join("/"), url: parsed.href };
+      }
+    }
+  } catch (err) {
+    return null;
+  }
+  return { kind: hint === "live_url" ? "live_url" : "url", label: label, url: url };
+}
+
+function fallbackReferences(item) {
+  const out = [];
+  const seen = new Set();
+  const push = (ref) => {
+    if (!ref || !ref.url || seen.has(ref.url)) return;
+    seen.add(ref.url);
+    out.push(ref);
+  };
+  for (const link of item.links || []) {
+    if (link.url) {
+      const hint = link.kind === "pr" ? "github_pr" : link.kind === "url" ? "live_url" : null;
+      push(classifyUrl(link.url, hint));
+    } else if (link.kind === "pr" && link.ref) {
+      const match = /^([^/]+)\/([^#]+)#(\d+)$/.exec(link.ref);
+      if (match) push({ kind: "github_pr", label: match[1] + "/" + match[2] + "#" + match[3], url: "https://github.com/" + match[1] + "/" + match[2] + "/pull/" + match[3] });
+    }
+  }
+  const texts = [item.description, item.done_means, item.close_note, item.question, (item.recent_comments || []).map((c) => c.body).join("\n")];
+  if (window.FleetMarkdown) {
+    for (const text of texts) {
+      for (const url of window.FleetMarkdown.extractUrls(text || "")) {
+        push(classifyUrl(url));
+      }
+    }
+  }
+  return out;
+}
+
+function renderReferences(item, detail) {
+  const card = itemSection("references-card", "Clickable References", "");
+  const refs = detail && (detail.references || []).length ? detail.references : fallbackReferences(item);
+  if (!refs.length) {
+    card.appendChild(h("p", "muted", "No external references recorded."));
+    return card;
+  }
+  const groups = [
+    ["Live URLs", ["live_url", "url"]],
+    ["Pull Requests", ["github_pr"]],
+    ["Commits & Tags", ["github_commit", "github_tag"]],
+  ];
+  const grouped = new Set();
+  for (const [label, kinds] of groups) {
+    const items = refs.filter((ref) => kinds.includes(ref.kind));
+    if (!items.length) continue;
+    items.forEach((ref) => grouped.add(ref));
+    card.appendChild(h("h3", "subhead", label));
+    const list = h("ul", "reference-list");
+    for (const ref of items) {
+      const li = document.createElement("li");
+      const anchor = externalLink(ref.url, ref.label || ref.url, "reference-link");
+      li.appendChild(anchor || h("span", "", ref.label || ref.url));
+      list.appendChild(li);
+    }
+    card.appendChild(list);
+  }
+  const rest = refs.filter((ref) => !grouped.has(ref));
+  if (rest.length) {
+    card.appendChild(h("h3", "subhead", "Other"));
+    const list = h("ul", "reference-list");
+    for (const ref of rest) {
+      const li = document.createElement("li");
+      const anchor = externalLink(ref.url, ref.label || ref.url, "reference-link");
+      li.appendChild(anchor || h("span", "", ref.label || ref.url));
+      list.appendChild(li);
+    }
+    card.appendChild(list);
+  }
+  return card;
+}
+
+function renderMetadata(item, detail) {
+  const card = itemSection("metadata-card", "Ticket Metadata", "");
+  const meta = h("div", "item-meta-grid");
   meta.appendChild(metaRow("Host", item.host_label || item.host_id));
-  meta.appendChild(metaRow("Projects", (item.projects || []).join(", ") || "general"));
+  meta.appendChild(metaRow("Card key", item.card_key || item.host_id + ":" + item.uid));
+  meta.appendChild(metaRow("Version", String(detail ? detail.version : item.version || 0)));
   meta.appendChild(metaRow("Created", fmtLocal(item.created_at)));
   meta.appendChild(metaRow("Updated", fmtLocal(item.updated_at)));
   if (item.closed_at) meta.appendChild(metaRow("Closed", fmtLocal(item.closed_at)));
-  drawer.appendChild(meta);
-
-  if (item.effective_activity_state === "stale_working") {
-    const notice = h("div", "note note--warning");
-    notice.appendChild(h("strong", "", "Host offline"));
-    notice.appendChild(document.createTextNode(" — the worker was last seen running before this host stopped syncing. Treat it as stale, not live."));
-    drawer.appendChild(notice);
-  }
-
-  const workers = (item.live_activity && item.live_activity.active_workers) || [];
-  if (workers.length) {
-    const section = drawerSection("Live Workers");
-    const list = h("ul", "worker-list");
-    for (const worker of workers) {
-      const li = h("li", "worker");
-      li.appendChild(h("span", "mono", worker.dispatch_id || "unknown"));
-      li.appendChild(h("span", "muted", (worker.agent || "unknown agent") + " · " + (worker.host || "unknown host")));
-      if (worker.started_at) li.appendChild(h("span", "muted", "started " + fmtLocal(worker.started_at)));
-      list.appendChild(li);
-    }
-    section.appendChild(list);
-    drawer.appendChild(section);
-  }
-
-  if (item.question) {
-    const note = h("div", "note note--question");
-    note.appendChild(h("strong", "", "Needs your decision"));
-    note.appendChild(h("p", "", item.question));
-    note.appendChild(h("p", "muted", "Reply in Orca on " + (item.host_label || item.host_id) + " to update this item."));
-    drawer.appendChild(note);
-  }
-  if (item.wait_note) {
-    const note = h("div", "note note--wait");
-    note.appendChild(h("strong", "", "Waiting On"));
-    note.appendChild(h("p", "", item.wait_note));
-    drawer.appendChild(note);
-  }
-
-  if (item.done_means) {
-    const section = drawerSection("Done Means");
-    section.appendChild(h("p", "", item.done_means));
-    drawer.appendChild(section);
-  }
-  if (item.description) {
-    const section = drawerSection("Description");
-    section.appendChild(h("p", "pre-wrap", item.description));
-    drawer.appendChild(section);
-  }
-
-  const links = Array.isArray(item.links) ? item.links : [];
-  if (links.length) {
-    const section = drawerSection("Linked Work & References");
-    for (const link of links) {
-      const entry = h("div", "link-entry");
-      const line = h("div", "link-line");
-      line.appendChild(h("span", "chip chip--kind", link.kind || "link"));
-      if (link.url) {
-        const anchor = externalLink(link.url, link.title || link.ref || link.url, "link-title");
-        line.appendChild(anchor || h("span", "link-title", link.title || link.ref || ""));
-      } else {
-        line.appendChild(h("span", "link-title", link.title || link.ref || ""));
-      }
-      const metaBits = [link.state, link.agent, link.host].filter(Boolean).join(" · ");
-      if (metaBits) line.appendChild(h("span", "muted", metaBits));
-      entry.appendChild(line);
-      if (link.ref && link.ref !== link.title) entry.appendChild(h("div", "mono muted small", link.ref));
-      if (link.report_body) {
-        const details = document.createElement("details");
-        details.appendChild(h("summary", "", link.report_subject || "Worker report"));
-        details.appendChild(h("pre", "report-body", link.report_body));
-        entry.appendChild(details);
-      }
-      section.appendChild(entry);
-    }
-    drawer.appendChild(section);
-  }
-
-  const comments = Array.isArray(item.recent_comments) ? item.recent_comments : [];
-  if (comments.length) {
-    const section = drawerSection("Recent Comments");
-    for (const comment of comments) {
-      const entry = h("div", "comment");
-      entry.appendChild(h("div", "comment-head", (comment.author || "unknown") + " · " + fmtLocal(comment.created_at)));
-      entry.appendChild(h("p", "pre-wrap", comment.body));
-      section.appendChild(entry);
-    }
-    drawer.appendChild(section);
-  }
-
-  const footer = h("div", "drawer-footer");
-  footer.appendChild(h("span", "muted", "Read-only view. Edit this item in Orca on " + (item.host_label || item.host_id) + "."));
-  drawer.appendChild(footer);
-
-  document.getElementById("drawer-backdrop").hidden = false;
-  drawer.hidden = false;
-  document.body.classList.add("drawer-open");
-  const close = drawer.querySelector(".icon-button");
-  if (close) close.focus();
+  if (detail) meta.appendChild(metaRow("Fetched", fmtLocal(detail.fetched_at_utc)));
+  card.appendChild(meta);
+  card.appendChild(h("p", "muted small", "Read-only view. Edit this item in Orca on " + (item.host_label || item.host_id) + "."));
+  return card;
 }
 
-function closeDrawer() {
-  state.selectedCard = null;
-  document.getElementById("drawer").hidden = true;
-  document.getElementById("drawer-backdrop").hidden = true;
-  document.body.classList.remove("drawer-open");
+/* ---------- screenshot lightbox ---------- */
+
+function openLightboxBySha(sha) {
+  const index = state.gallery.findIndex((ref) => ref.sha256 === sha);
+  openLightbox(index >= 0 ? index : 0);
+}
+
+function openLightbox(index) {
+  if (!state.gallery.length) return;
+  state.lightboxIndex = (index + state.gallery.length) % state.gallery.length;
+  const ref = state.gallery[state.lightboxIndex];
+  const img = document.getElementById("lightbox-image");
+  img.src = "/api/media/" + encodeURIComponent(ref.sha256);
+  img.alt = ref.name || "screenshot";
+  document.getElementById("lightbox-caption").textContent = (ref.name || "Screenshot") + " · " + (state.lightboxIndex + 1) + " / " + state.gallery.length;
+  document.getElementById("lightbox").hidden = false;
+  document.body.classList.add("lightbox-open");
+  document.getElementById("lightbox-close").focus();
+}
+
+function closeLightbox() {
+  document.getElementById("lightbox").hidden = true;
+  document.getElementById("lightbox-image").removeAttribute("src");
+  document.body.classList.remove("lightbox-open");
+}
+
+function stepLightbox(delta) {
+  if (!state.gallery.length) return;
+  openLightbox(state.lightboxIndex + delta);
 }
 
 /* ---------- radar ---------- */
@@ -1069,18 +1597,78 @@ function renderRadar() {
   renderRadarSources();
 }
 
-/* ---------- tabs & events ---------- */
+/* ---------- board state, routing & events ---------- */
+
+function saveBoardState() {
+  if (state.view !== "board") return;
+  const columnScroll = {};
+  document.querySelectorAll(".column[data-status]").forEach((column) => {
+    const body = column.querySelector(".column-body");
+    if (body) columnScroll[column.dataset.status] = body.scrollTop;
+  });
+  const payload = {
+    filters: { ...state.filters },
+    mobileStatus: state.mobileStatus,
+    doneExpanded: state.doneExpanded,
+    scrollY: window.scrollY,
+    columnScroll,
+  };
+  try {
+    window.sessionStorage.setItem(BOARD_STATE_KEY, JSON.stringify(payload));
+  } catch (err) {
+    /* storage may be unavailable in private contexts */
+  }
+}
+
+function applyBoardStateFromStorage() {
+  let payload = null;
+  try {
+    const raw = window.sessionStorage.getItem(BOARD_STATE_KEY);
+    if (raw) payload = JSON.parse(raw);
+  } catch (err) {
+    payload = null;
+  }
+  if (!payload) return false;
+  const filters = payload.filters || {};
+  state.filters = {
+    host: filters.host === undefined ? null : filters.host,
+    project: filters.project || "all",
+    search: filters.search || "",
+    showCanceled: Boolean(filters.showCanceled),
+  };
+  state.mobileStatus = payload.mobileStatus || "needs_you";
+  state.doneExpanded = Boolean(payload.doneExpanded);
+
+  const search = document.getElementById("search");
+  if (search) search.value = state.filters.search;
+  const canceled = document.getElementById("show-canceled");
+  if (canceled) canceled.checked = state.filters.showCanceled;
+
+  renderBoard();
+  window.requestAnimationFrame(() => {
+    window.scrollTo(0, payload.scrollY || 0);
+    const columnScroll = payload.columnScroll || {};
+    document.querySelectorAll(".column[data-status]").forEach((column) => {
+      const body = column.querySelector(".column-body");
+      const top = columnScroll[column.dataset.status];
+      if (body && typeof top === "number") body.scrollTop = top;
+    });
+  });
+  return true;
+}
 
 function setTab(tab, updateHash) {
   state.tab = tab === "radar" ? "radar" : "board";
+  state.view = state.tab;
+  document.getElementById("view-item").hidden = true;
+  document.getElementById("view-board").hidden = state.tab !== "board";
+  document.getElementById("view-radar").hidden = state.tab !== "radar";
   document.querySelectorAll(".tab").forEach((btn) => {
     const active = btn.dataset.tab === state.tab;
     btn.classList.toggle("is-active", active);
     if (active) btn.setAttribute("aria-current", "page");
     else btn.removeAttribute("aria-current");
   });
-  document.getElementById("view-board").hidden = state.tab !== "board";
-  document.getElementById("view-radar").hidden = state.tab !== "radar";
   if (updateHash !== false) {
     const hash = state.tab === "radar" ? "#radar" : "#board";
     if (window.location.hash !== hash) history.replaceState(null, "", hash);
@@ -1092,7 +1680,29 @@ function setTab(tab, updateHash) {
         return loadRadar(state.radarWeek);
       })
       .catch((err) => toast("Radar load failed: " + err.message));
+    return;
   }
+  if (!state.boardLoaded) {
+    loadBoard()
+      .then(() => {
+        if (!applyBoardStateFromStorage()) renderBoard();
+      })
+      .catch((err) => toast("Board load failed: " + err.message));
+    return;
+  }
+  if (!applyBoardStateFromStorage()) renderBoard();
+}
+
+function selectTab(tab) {
+  if (state.view === "item") {
+    window.history.pushState({ view: "board" }, "", "/");
+  }
+  setTab(tab, true);
+}
+
+function showBoardView() {
+  state.view = "board";
+  setTab("board", false);
 }
 
 function parseHash() {
@@ -1102,19 +1712,42 @@ function parseHash() {
   return { tab: tab === "radar" ? "radar" : "board", params };
 }
 
+function parseLocation() {
+  const match = ITEM_PATH_RE.exec(window.location.pathname);
+  if (match) return { view: "item", host: match[1], number: Number(match[2]) };
+  return { view: "board" };
+}
+
+function handleRoute() {
+  const route = parseLocation();
+  if (route.view === "item") {
+    showItemView(route.host, route.number);
+    return;
+  }
+  state.item = null;
+  const parsed = parseHash();
+  if (parsed.tab === "radar") {
+    setTab("radar", false);
+  } else {
+    showBoardView();
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => setTab(btn.dataset.tab));
+    btn.addEventListener("click", () => selectTab(btn.dataset.tab));
   });
   const search = document.getElementById("search");
   search.addEventListener("input", () => {
     state.filters.search = search.value;
     renderBoard();
+    saveBoardState();
   });
   const canceled = document.getElementById("show-canceled");
   canceled.addEventListener("change", () => {
     state.filters.showCanceled = canceled.checked;
     renderBoard();
+    saveBoardState();
   });
   document.getElementById("refresh").addEventListener("click", refresh);
   const signout = document.getElementById("signout");
@@ -1127,10 +1760,28 @@ function bindEvents() {
       }
     });
   }
-  document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeDrawer();
+
+  document.getElementById("lightbox-close").addEventListener("click", closeLightbox);
+  document.getElementById("lightbox-prev").addEventListener("click", () => stepLightbox(-1));
+  document.getElementById("lightbox-next").addEventListener("click", () => stepLightbox(1));
+  document.getElementById("lightbox").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeLightbox();
   });
+  document.addEventListener("keydown", (event) => {
+    const lightbox = document.getElementById("lightbox");
+    if (lightbox.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeLightbox();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepLightbox(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepLightbox(1);
+    }
+  });
+
   document.getElementById("radar-week").addEventListener("change", (event) => {
     loadRadar(event.target.value);
   });
@@ -1143,10 +1794,14 @@ function bindEvents() {
     state.radarFilters.search = radarSearch.value;
     renderRadarTable();
   });
+  window.addEventListener("popstate", handleRoute);
   window.addEventListener("hashchange", () => {
+    if (parseLocation().view === "item") return;
     const parsed = parseHash();
-    if (parsed.tab !== state.tab) setTab(parsed.tab, false);
+    if (parsed.tab !== state.tab || state.view === "item") setTab(parsed.tab, false);
   });
+  window.addEventListener("beforeunload", saveBoardState);
+  window.addEventListener("pagehide", saveBoardState);
 }
 
 function scheduleRefresh() {
@@ -1158,23 +1813,31 @@ function scheduleRefresh() {
 
 async function init() {
   bindEvents();
-  const parsed = parseHash();
+  const route = parseLocation();
   try {
-    await Promise.all([loadConfig(), loadBoard()]);
+    await loadConfig();
+    if (route.view === "item") {
+      showItemView(route.host, route.number);
+      scheduleRefresh();
+      return;
+    }
+    await loadBoard();
+    renderRadarWeeks();
+    const parsed = parseHash();
+    if (parsed.tab === "radar") {
+      const week = parsed.params.get("week");
+      if (week) state.radarWeek = week;
+      setTab("radar", false);
+    } else {
+      const host = parsed.params.get("host");
+      setTab("board", false);
+      if (host) {
+        state.filters.host = host;
+        renderBoard();
+      }
+    }
   } catch (err) {
     toast("Initial load failed: " + err.message);
-  }
-  renderBoard();
-  renderRadarWeeks();
-  if (parsed.tab === "radar") {
-    const week = parsed.params.get("week");
-    if (week) state.radarWeek = week;
-    setTab("radar", false);
-  } else {
-    setTab("board", false);
-    const host = parsed.params.get("host");
-    if (host) state.filters.host = host;
-    renderBoard();
   }
   scheduleRefresh();
 }

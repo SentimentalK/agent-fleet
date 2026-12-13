@@ -67,7 +67,7 @@ func (s *Server) uiAuthMisconfigured() bool {
 // uiAuthMisconfigExempt lists routes that keep working for k3s probes and
 // machine ingest even when the UI token is required but missing.
 func uiAuthMisconfigExempt(path string) bool {
-	return path == "/healthz" || path == "/readyz" || strings.HasPrefix(path, "/api/ingest/")
+	return path == "/healthz" || path == "/readyz" || path == "/metrics" || strings.HasPrefix(path, "/api/ingest/")
 }
 
 // gateUI enforces UI sessions for the SPA and every read API. When a session
@@ -78,7 +78,10 @@ func (s *Server) gateUI(w http.ResponseWriter, r *http.Request) bool {
 	switch {
 	case path == "/healthz", path == "/readyz",
 		path == "/login", path == "/auth/login", path == "/auth/logout",
-		path == "/styles.css", path == "/app.js":
+		path == "/styles.css", path == "/app.js", path == "/markdown.js":
+		return true
+	case path == "/metrics":
+		// The handler enforces Bearer-or-cookie auth itself.
 		return true
 	case strings.HasPrefix(path, "/api/ingest/"):
 		return true
@@ -87,7 +90,15 @@ func (s *Server) gateUI(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if path == "/" {
-		s.writeLoginPage(w, http.StatusOK, "")
+		s.writeLoginPage(w, http.StatusOK, "", "/")
+		return false
+	}
+	if strings.HasPrefix(path, "/item/") {
+		if _, _, ok := parseItemPath(path); !ok {
+			writeError(w, http.StatusNotFound, "not_found", "unknown route")
+			return false
+		}
+		s.writeLoginPage(w, http.StatusOK, "", path)
 		return false
 	}
 	writeError(w, http.StatusUnauthorized, "unauthorized", "sign in required")
@@ -164,26 +175,27 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
-func parseLoginToken(w http.ResponseWriter, r *http.Request) (token string, isForm bool, err error) {
+func parseLoginToken(w http.ResponseWriter, r *http.Request) (token, next string, isForm bool, err error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if isJSONRequest(r) {
 		var payload struct {
 			Token string `json:"token"`
+			Next  string `json:"next"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			return "", false, fmt.Errorf("invalid JSON body")
+			return "", "", false, fmt.Errorf("invalid JSON body")
 		}
-		return payload.Token, false, nil
+		return payload.Token, payload.Next, false, nil
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return "", true, fmt.Errorf("unable to read request body")
+		return "", "", true, fmt.Errorf("unable to read request body")
 	}
 	values, err := url.ParseQuery(string(body))
 	if err != nil {
-		return "", true, fmt.Errorf("invalid form body")
+		return "", "", true, fmt.Errorf("invalid form body")
 	}
-	return values.Get("token"), true, nil
+	return values.Get("token"), values.Get("next"), true, nil
 }
 
 func clientIP(r *http.Request) string {
@@ -238,11 +250,12 @@ func (l *loginLimiter) allow(ip string) bool {
 
 type loginPageData struct {
 	Error string
+	Next  string
 }
 
-func (s *Server) writeLoginPage(w http.ResponseWriter, status int, message string) {
+func (s *Server) writeLoginPage(w http.ResponseWriter, status int, message, next string) {
 	var buf bytes.Buffer
-	if err := s.login.Execute(&buf, loginPageData{Error: message}); err != nil {
+	if err := s.login.Execute(&buf, loginPageData{Error: message, Next: safeNextPath(next)}); err != nil {
 		writeError(w, http.StatusInternalServerError, "template_error", "unable to render login page")
 		return
 	}
@@ -256,12 +269,13 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r, http.MethodGet, http.MethodHead) {
 		return
 	}
+	next := safeNextPath(r.URL.Query().Get("next"))
 	if !s.uiAuthEnabled() || s.sessionValid(r) {
-		w.Header().Set("Location", "/")
+		w.Header().Set("Location", next)
 		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
-	s.writeLoginPage(w, http.StatusOK, "")
+	s.writeLoginPage(w, http.StatusOK, "", next)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -277,17 +291,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts, try again shortly")
 			return
 		}
-		s.writeLoginPage(w, http.StatusTooManyRequests, "Too many attempts. Wait a minute and try again.")
+		s.writeLoginPage(w, http.StatusTooManyRequests, "Too many attempts. Wait a minute and try again.", "")
 		return
 	}
-	token, isForm, err := parseLoginToken(w, r)
+	token, next, isForm, err := parseLoginToken(w, r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	next = safeNextPath(next)
 	if !constantTimeEqual(token, s.cfg.UIToken) {
 		if isForm {
-			s.writeLoginPage(w, http.StatusUnauthorized, "Invalid access token. Try again.")
+			s.writeLoginPage(w, http.StatusUnauthorized, "Invalid access token. Try again.", next)
 			return
 		}
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid access token")
@@ -295,11 +310,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setSessionCookie(w, r)
 	if isForm {
-		w.Header().Set("Location", "/")
+		w.Header().Set("Location", next)
 		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "next": next})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

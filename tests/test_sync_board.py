@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import io
+import hashlib
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -345,3 +346,308 @@ class PushTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+WEBP_MAGIC = b"RIFF\x00\x00\x00\x00WEBP"
+
+
+def png_bytes(size=64, seed=1):
+    data = PNG_MAGIC + bytes((seed + i) % 251 for i in range(max(0, size - len(PNG_MAGIC))))
+    return data
+
+
+def webp_bytes(size=32, seed=2):
+    return WEBP_MAGIC + bytes((seed + i) % 251 for i in range(max(0, size - len(WEBP_MAGIC))))
+
+
+def detail_event(event_id="e1", kind="commented", text="", actor="bot", images=None, ask=None, answers=None):
+    payload = {"text": text}
+    if images:
+        payload["images"] = images
+    if ask:
+        payload["ask"] = ask
+    if answers:
+        payload["answers"] = answers
+    return {
+        "id": event_id,
+        "kind": kind,
+        "actor": {"kind": actor},
+        "actor_kind": actor,
+        "actor_label": "Bot" if actor == "bot" else actor.capitalize(),
+        "text": text,
+        "images": images or [],
+        "ask": ask,
+        "answers_id": answers or "",
+        "data": payload,
+        "at": 1735689600000,
+    }
+
+
+def show_result(number=10, version=3, events=None, uid="uid-1", status="in_progress", **raw_overrides):
+    item = raw_item(uid=uid, number=number, version=version, status=status, **raw_overrides)
+    return {"item": item, "events": events or []}
+
+
+def cache_item(uid="uid-1", version=3, detail=None, local_media=None):
+    return {
+        "uid": uid,
+        "version": version,
+        "fetched_at_utc": "2026-12-12T23:55:00Z",
+        "detail": detail if detail is not None else {"media": [], "events": [], "delivery_report": None},
+        "local_media": local_media or {},
+    }
+
+
+class DetailCacheTests(unittest.TestCase):
+    def test_steady_state_cache_hit_runs_zero_item_show(self):
+        raw = raw_item(uid="uid-1", number=10, version=3)
+        cache = {"cache_version": 1, "host_id": "workstation-a", "items": {"10": cache_item()}, "media_cache": {}}
+        calls = []
+
+        def runner(args):
+            calls.append(list(args))
+            return {"result": {"item": raw, "events": []}}
+
+        numbers, details = sync_board.sync_stale_details(runner, [raw], cache)
+        self.assertEqual(numbers, [])
+        self.assertEqual(details, {})
+        self.assertEqual(calls, [])
+
+    def test_version_increment_fetches_only_that_item(self):
+        raw_a = raw_item(uid="uid-a", number=10, version=3)
+        raw_b = raw_item(uid="uid-b", number=11, version=4)
+        cache = {
+            "cache_version": 1,
+            "host_id": "workstation-a",
+            "items": {"10": cache_item(uid="uid-a", version=3), "11": cache_item(uid="uid-b", version=4)},
+            "media_cache": {},
+        }
+        raw_b["version"] = 5
+        calls = []
+
+        def runner(args):
+            calls.append(list(args))
+            return {"ok": True, "result": {"item": raw_b, "events": []}}
+
+        numbers, details = sync_board.sync_stale_details(runner, [raw_a, raw_b], cache)
+        self.assertEqual(numbers, [11])
+        self.assertEqual(calls, [["bot", "item", "show", "11"]])
+        self.assertIn(11, details)
+
+    def test_empty_detail_versions_repushes_without_item_show(self):
+        cache = {
+            "cache_version": 1,
+            "host_id": "workstation-a",
+            "items": {"10": cache_item(version=5, detail={"media": [], "events": [], "delivery_report": None})},
+            "media_cache": {},
+        }
+        pending = sync_board.pending_detail_numbers(cache, {})
+        self.assertEqual(pending, ["10"])
+        captured = []
+
+        def opener(request, timeout=0):
+            captured.append(request)
+            return FakeResponse(200, '{"ok":true}')
+
+        pushed = sync_board.push_pending_details(
+            "https://fleet.example.com", "workstation-a", "token", cache, pending, 5, opener=opener
+        )
+        self.assertEqual(pushed, 1)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].get_method(), "PUT")
+        self.assertTrue(captured[0].full_url.endswith("/api/ingest/hosts/workstation-a/items/10/detail"))
+
+
+class DetailNormalizationTests(unittest.TestCase):
+    def test_local_paths_never_cross_the_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shot.png"
+            path.write_bytes(png_bytes(80))
+            show = show_result(events=[detail_event(images=[{"path": str(path), "name": "shot.png", "bytes": 80}])])
+            detail, local = sync_board.normalize_item_detail(show, show, host_id="workstation-a", compress_enabled=False)
+            serialized = json.dumps(detail, ensure_ascii=False)
+            self.assertNotIn(str(path), serialized)
+            self.assertNotIn(tmp, serialized)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(detail["media"][0]["sha256"], digest)
+            self.assertEqual(detail["media"][0]["mime"], "image/png")
+            self.assertIn(digest, local)
+            self.assertEqual(local[digest]["path"], str(path.resolve()))
+
+    def test_missing_bad_magic_and_oversized_media_degrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "good.png"
+            good.write_bytes(png_bytes(64))
+            bad = Path(tmp) / "note.txt"
+            bad.write_text("not an image", encoding="utf-8")
+            images = [
+                {"path": str(Path(tmp) / "missing.png"), "name": "missing.png", "bytes": 12},
+                {"path": str(bad), "name": "note.txt", "bytes": 11},
+                {"path": str(good), "name": "good.png", "bytes": 64},
+            ]
+            show = show_result(events=[detail_event(images=images)])
+            detail, local = sync_board.normalize_item_detail(
+                show, show, host_id="workstation-a", compress_enabled=False, max_bytes=10
+            )
+            refs = detail["media"]
+            self.assertFalse(refs[0]["available"])
+            self.assertFalse(refs[1]["available"])
+            self.assertFalse(refs[2]["available"])
+            self.assertEqual(refs[2]["note"], "exceeds max media bytes")
+            self.assertEqual(local, {})
+
+    def test_image_count_hints(self):
+        payload = sync_board.build_payload([raw_item(number=10)], [], host_id="workstation-a")
+        detail = {
+            "events": [
+                {"kind": "commented", "text": "one"},
+                {"kind": "commented", "text": "two"},
+                {"kind": "status", "text": ""},
+            ],
+            "media": [{"available": True}, {"available": False}],
+            "delivery_report": {"source": "comment", "body": "x"},
+        }
+        cache = {"items": {"10": {"detail": detail}}}
+        sync_board.apply_detail_hints(payload, cache)
+        item = payload["items"][0]
+        self.assertEqual(item["comment_count"], 2)
+        self.assertEqual(item["image_count"], 1)
+        self.assertTrue(item["has_delivery_report"])
+
+
+class DeliveryReportTests(unittest.TestCase):
+    def test_explicit_marker_pins_in_progress(self):
+        events = [detail_event("e1", text="## Delivery Report\n\nShipped"), detail_event("e2", text="progress update")]
+        report = sync_board.build_delivery_report({"status": "in_progress"}, events)
+        self.assertEqual(report["event_id"], "e1")
+        self.assertEqual(report["source"], "comment")
+
+    def test_five_part_markers_pin_planned_item(self):
+        text = "① 原始目标\n② 交付物\n③ 客观证据\n"
+        report = sync_board.build_delivery_report({"status": "planned"}, [detail_event("e7", text=text)])
+        self.assertEqual(report["event_id"], "e7")
+
+    def test_done_item_falls_back_to_rich_comment(self):
+        body = "x" * 140
+        report = sync_board.build_delivery_report({"status": "done"}, [detail_event("e2", text=body)])
+        self.assertEqual(report["source"], "comment")
+        self.assertEqual(report["event_id"], "e2")
+
+    def test_progress_note_on_open_item_is_not_pinned(self):
+        report = sync_board.build_delivery_report({"status": "in_progress"}, [detail_event("e1", text="halfway there")])
+        self.assertIsNone(report)
+
+    def test_close_note_and_dispatch_report_legacy_fallbacks(self):
+        close = sync_board.build_delivery_report({"status": "done", "closeNote": "Closed by owner"}, [])
+        self.assertEqual(close["source"], "close_note")
+        self.assertEqual(close["body"], "Closed by owner")
+        dispatch = sync_board.build_delivery_report(
+            {"status": "done", "links": [{"kind": "dispatch", "report": {"body": "Worker report body"}, "settledAt": 1735689600000}]},
+            [],
+        )
+        self.assertEqual(dispatch["source"], "dispatch_report")
+        self.assertEqual(dispatch["body"], "Worker report body")
+
+
+class ReferenceTests(unittest.TestCase):
+    def test_extracts_and_classifies_links_and_text(self):
+        item = raw_item(
+            description="See https://github.com/acme/repo/pull/9 and https://github.com/acme/repo/commit/abcdef1234567 and https://example.com/live.",
+            links=[{"kind": "pr", "ref": "acme/repo#7", "title": "PR title"}],
+        )
+        refs = sync_board.build_references(item, [])
+        by_kind = {(ref["kind"], ref["label"]) for ref in refs}
+        self.assertIn(("github_pr", "acme/repo#7"), by_kind)
+        self.assertIn(("github_pr", "acme/repo#9"), by_kind)
+        self.assertIn(("github_commit", "acme/repo@abcdef1"), by_kind)
+        self.assertIn(("url", "https://example.com/live"), by_kind)
+        self.assertEqual(len(refs), len({ref["url"] for ref in refs}))
+
+    def test_tag_url_classifies(self):
+        refs = sync_board.build_references(raw_item(description="See https://github.com/acme/repo/releases/tag/v1.2.3"), [])
+        self.assertEqual(refs[0]["kind"], "github_tag")
+        self.assertEqual(refs[0]["label"], "acme/repo@v1.2.3")
+
+
+class CompressionTests(unittest.TestCase):
+    def test_mocked_pillow_compression_shrinks_to_webp_and_uploads_it(self):
+        original = png_bytes(120)
+        compressed = webp_bytes(32)
+        with mock.patch.object(sync_board, "_compress_with_pillow", return_value=compressed) as pillow:
+            upload, mime, name = sync_board.optimize_media_bytes(original, "screenshot.png")
+            self.assertTrue(pillow.called)
+            self.assertEqual(upload, compressed)
+            self.assertEqual(mime, "image/webp")
+            self.assertEqual(name, "screenshot.webp")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "screenshot.png"
+                path.write_bytes(original)
+                artifact_dir = Path(tmp) / "artifacts"
+                ref, local = sync_board.prepare_local_image(
+                    str(path),
+                    max_width=800,
+                    quality=82,
+                    compress_enabled=True,
+                    max_bytes=1024 * 1024,
+                    media_cache={},
+                    artifact_dir=artifact_dir,
+                )
+                digest = hashlib.sha256(compressed).hexdigest()
+                self.assertEqual(ref["sha256"], digest)
+                self.assertEqual(ref["mime"], "image/webp")
+                self.assertEqual(ref["name"], "screenshot.webp")
+                self.assertTrue(Path(local["upload_path"]).is_file())
+                self.assertNotEqual(local["upload_path"], str(path))
+
+                captured = {}
+
+                def opener(request, timeout=0):
+                    captured["url"] = request.full_url
+                    captured["headers"] = {key.lower(): value for key, value in request.headers.items()}
+                    captured["data"] = request.data
+                    return FakeResponse(200, '{"ok":true}')
+
+                status, _body = sync_board.upload_media(
+                    "https://fleet.example.com", digest, local, "token", 5, opener=opener
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(captured["data"], compressed)
+                self.assertEqual(captured["headers"]["content-type"], "image/webp")
+                self.assertTrue(captured["url"].endswith("/api/ingest/media/" + digest))
+
+    def test_fallback_when_pillow_unavailable_or_not_smaller(self):
+        original = png_bytes(120)
+        with mock.patch.object(sync_board, "_compress_with_pillow", return_value=None), mock.patch.object(
+            sync_board, "_compress_with_cwebp", return_value=None
+        ):
+            upload, mime, name = sync_board.optimize_media_bytes(original, "screenshot.png")
+        self.assertEqual(upload, original)
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(name, "screenshot.png")
+
+        with mock.patch.object(sync_board, "_compress_with_pillow", return_value=webp_bytes(4096)):
+            upload, mime, _name = sync_board.optimize_media_bytes(original, "screenshot.png")
+        self.assertEqual(upload, original)
+        self.assertEqual(mime, "image/png")
+
+    def test_no_media_compress_bypasses_optimization(self):
+        original = png_bytes(120)
+        compressed = webp_bytes(32)
+        with mock.patch.object(sync_board, "_compress_with_pillow", return_value=compressed) as pillow:
+            upload, mime, _name = sync_board.optimize_media_bytes(original, "screenshot.png", compress_enabled=False)
+            self.assertFalse(pillow.called)
+        self.assertEqual(upload, original)
+        self.assertEqual(mime, "image/png")
+        self.assertTrue(sync_board.parse_args(["--no-media-compress"]).no_media_compress)
+
+
+class VMMediaMetricsTests(unittest.TestCase):
+    def test_media_gauges_are_pushed(self):
+        payload = sync_board.build_payload([raw_item()], [], host_id="workstation-a", synced_at_utc="2026-12-12T20:15:00Z")
+        lines = sync_board.board_prometheus_lines(
+            payload, {"bytes": 4096, "count": 2, "quota_bytes": 536870912}
+        )
+        self.assertIn('fleet_board_media_bytes{host_id="workstation-a"} 4096 1797106500000', lines)
+        self.assertIn('fleet_board_media_count{host_id="workstation-a"} 2 1797106500000', lines)
+        self.assertIn('fleet_board_media_quota_bytes{host_id="workstation-a"} 536870912 1797106500000', lines)

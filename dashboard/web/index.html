@@ -46,6 +46,10 @@
         <div id="board-empty" class="empty-state" hidden>No cards match the current filters.</div>
       </section>
 
+      <section id="view-item" class="view view--item" hidden aria-labelledby="item-page-title">
+        <div id="item-root" class="item-root"></div>
+      </section>
+
       <section id="view-radar" class="view" hidden aria-labelledby="radar-heading">
         <h2 id="radar-heading" class="sr-only">Weekly model market radar</h2>
         <div class="radar-toolbar">
@@ -80,10 +84,16 @@
       </section>
     </main>
 
-    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
-    <aside id="drawer" class="drawer" hidden aria-modal="true" role="dialog" aria-labelledby="drawer-title"></aside>
+    <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot viewer">
+      <button id="lightbox-close" type="button" class="lightbox-close" aria-label="Close screenshot">×</button>
+      <button id="lightbox-prev" type="button" class="lightbox-nav lightbox-prev" aria-label="Previous screenshot">←</button>
+      <img id="lightbox-image" class="lightbox-image" alt="" />
+      <button id="lightbox-next" type="button" class="lightbox-nav lightbox-next" aria-label="Next screenshot">→</button>
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
     <div id="toast" class="toast" hidden role="status"></div>
 
+    <script src="/markdown.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>
