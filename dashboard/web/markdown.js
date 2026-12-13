@@ -167,8 +167,142 @@
   const QUOTE = /^\s*>\s?(.*)$/;
   const LIST = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
 
-  function isBlockStart(line) {
-    return FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line) || LIST.test(line);
+  const TABLE_ALIGN = { left: "md-align-left", center: "md-align-center", right: "md-align-right" };
+
+  function isEscaped(text, index) {
+    let backslashes = 0;
+    for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) backslashes += 1;
+    return backslashes % 2 === 1;
+  }
+
+  function splitTableRow(line) {
+    const s = String(line || "");
+    let pipes = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      if (s[i] === "|" && !isEscaped(s, i)) pipes += 1;
+    }
+    if (!pipes) return null;
+
+    let start = 0;
+    let end = s.length;
+    if (s[0] === "|") start = 1;
+    if (end > start && s[end - 1] === "|" && !isEscaped(s, end - 1)) end -= 1;
+
+    const cells = [];
+    let cell = "";
+    let inCode = false;
+    for (let i = start; i < end; i += 1) {
+      const ch = s[i];
+      if (ch === "\\" && s[i + 1] === "|") {
+        cell += "|";
+        i += 1;
+        continue;
+      }
+      if (ch === "`") {
+        if (inCode) {
+          inCode = false;
+          cell += ch;
+          continue;
+        }
+        if (s.indexOf("`", i + 1) !== -1) {
+          inCode = true;
+          cell += ch;
+          continue;
+        }
+      }
+      if (ch === "|" && !inCode) {
+        cells.push(cell.trim());
+        cell = "";
+        continue;
+      }
+      cell += ch;
+    }
+    cells.push(cell.trim());
+    return { cells };
+  }
+
+  function delimiterAlignments(line) {
+    const row = splitTableRow(line);
+    if (!row || !row.cells.length) return null;
+    const alignments = [];
+    for (const cell of row.cells) {
+      if (!/^:?-+:?$/.test(cell)) return null;
+      const head = cell[0] === ":";
+      const tail = cell[cell.length - 1] === ":";
+      alignments.push(head && tail ? "center" : head ? "left" : tail ? "right" : null);
+    }
+    return alignments;
+  }
+
+  function isTableStart(lines, index) {
+    if (!lines || index + 1 >= lines.length) return false;
+    const header = splitTableRow(lines[index]);
+    if (!header) return false;
+    const alignments = delimiterAlignments(lines[index + 1]);
+    if (!alignments) return false;
+    if (header.cells.length !== alignments.length) return false;
+    return header.cells.every((cell) => cell !== "");
+  }
+
+  function tableBodyRows(lines, index) {
+    const rows = [];
+    let i = index + 2;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^\s*$/.test(line)) break;
+      if (FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line) || LIST.test(line)) break;
+      if (!splitTableRow(line)) break;
+      rows.push(line);
+      i += 1;
+    }
+    return rows;
+  }
+
+  function renderTable(frag, headerLine, alignments, bodyLines) {
+    const header = splitTableRow(headerLine);
+    const wrap = document.createElement("div");
+    wrap.className = "md-table-wrap";
+    const table = document.createElement("table");
+    table.className = "md-table";
+    wrap.appendChild(table);
+    frag.appendChild(wrap);
+
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    header.cells.forEach((text, index) => {
+      const th = document.createElement("th");
+      if (alignments[index]) th.className = TABLE_ALIGN[alignments[index]];
+      appendInline(th, text);
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const line of bodyLines) {
+      const cells = splitTableRow(line).cells;
+      const row = document.createElement("tr");
+      for (let index = 0; index < alignments.length; index += 1) {
+        const td = document.createElement("td");
+        if (alignments[index]) td.className = TABLE_ALIGN[alignments[index]];
+        if (index < cells.length) appendInline(td, cells[index]);
+        row.appendChild(td);
+      }
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+  }
+
+  function isBlockStart(lines, index) {
+    const line = lines[index];
+    return (
+      FENCE.test(line) ||
+      HEADING.test(line) ||
+      RULE.test(line) ||
+      QUOTE.test(line) ||
+      LIST.test(line) ||
+      isTableStart(lines, index)
+    );
   }
 
   function paragraph(frag, lines) {
@@ -251,6 +385,15 @@
         continue;
       }
 
+      if (isTableStart(lines, i)) {
+        const body = tableBodyRows(lines, i);
+        if (body.length > 0) {
+          renderTable(frag, lines[i], delimiterAlignments(lines[i + 1]), body);
+          i += 2 + body.length;
+          continue;
+        }
+      }
+
       const heading = HEADING.exec(line);
       if (heading) {
         const level = heading[1].length;
@@ -298,7 +441,7 @@
       }
 
       const para = [];
-      while (i < lines.length && !/^\s*$/.test(lines[i]) && !(para.length > 0 && isBlockStart(lines[i]))) {
+      while (i < lines.length && !/^\s*$/.test(lines[i]) && !(para.length > 0 && isBlockStart(lines, i))) {
         para.push(lines[i]);
         i += 1;
       }
