@@ -1,0 +1,28 @@
+"""Runs the dashboard/web/app.js regression suite under `node --test`."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NODE = shutil.which("node")
+
+
+@unittest.skipUnless(NODE, "node is not installed; JS test skipped")
+class AppJsTests(unittest.TestCase):
+    def test_app_js_suite_passes(self) -> None:
+        proc = subprocess.run(
+            [NODE, "--test", str(REPO_ROOT / "dashboard" / "web" / "app.test.js")],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
