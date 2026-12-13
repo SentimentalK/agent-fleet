@@ -1,6 +1,6 @@
 # Item 33: GFM pipe tables in delivery reports & delivery-report typography
 
-- **Status**: In progress
+- **Status**: Delivered (merged `f4decf3`, deployed; evidence below)
 - **Repo**: `agent-fleet` (public; zero external Go/Node/build deps; zero personal hostnames/IPs/usernames/secrets)
 - **Writable paths**: `dashboard/web/markdown.js`, `dashboard/web/styles.css`, `dashboard/web/markdown.test.js`, `tests/test_markdown_js.py`, this ticket.
 - **Not in scope**: server-side asset/caching code, `dashboard/web/app.js` and its tests, the `.model-table` responsive card layout, new dependencies, deployment manifests.
@@ -37,3 +37,12 @@ node --test dashboard/web/markdown.test.js
 - `merge_gate.py --tier m` passes; branch merged `--no-ff` into `main` and pushed.
 - Live deployment succeeds; item #31's report shows the rendered table with zero console/CSP errors; desktop and narrow screenshots recorded under `.runtime/deliveries/item-33/`.
 - Delivery report (`## 交付汇报`, five sections) written under `.runtime/deliveries/item-33/delivery-report.md`.
+
+## Outcome (2026-12-12)
+
+- Merge commit on `main`: `f4decf36f3274c88e0f7b74daefae6f7a7575bec` (`--no-ff`); feature commits `fa59d23`, `d45e5db`, `99f1716`, `e49cd01`.
+- Independent read-only Review, four rounds: `fa59d23` → `PASS_WITH_P2` (0 P0/P1; trailing-whitespace rows); `d45e5db` → `FAIL` (P1: ≤1023px cards stayed fit-content, so a wide table widened the page); `99f1716` → `PASS_WITH_P2` (P2: sibling cards shared the same geometry); `e49cd01` → `PASS` (P0=0/P1=0/P2=0). `merge_gate.py --tier m` → PASS, implementation dispatch ≠ review dispatch.
+- GFM tables: `splitTableRow` (outer pipes optional, `\|` escapes, code-span pipes kept, ≤3 leading spaces, trailing whitespace allowed), `delimiterAlignments` (`:---`/`:---:`/`---:` → `md-align-left/center/right` classes), 1+ body rows with ragged-cell padding/truncation, `<div class="md-table-wrap"><table class="md-table">` wrapper. Zero HTML sinks; every node is `createElement`/`createTextNode`/`textContent`.
+- Narrow layout root cause fixed once: `@media (max-width: 1023px) .item-layout { align-items: stretch }` so every item card (delivery, goal, timeline, references, metadata) gets the line width and wide tables scroll inside their wrapper instead of widening the page.
+- Evidence: `go vet` clean; `go test -race -count=1 ./...` ok; `python3 -m unittest discover -s tests` 118 tests OK; `node --test dashboard/web/markdown.test.js` 17 pass. Live deployment `git_sha=f4decf36f327`, `health_status=200`; item page renders 2 tables (report + the same comment in the timeline), 0 page overflow at 390/768/1024/1440, wrapper scrolls on mobile, dark theme header `rgb(23,32,51)` on `rgb(203,213,225)`. Artifacts: `.runtime/deliveries/item-33/` (`deploy.json`, `live-verification.json`, `live-assets.json`, screenshots). The only console entry is the edge-injected Cloudflare beacon blocked by `script-src 'self'`; it appears identically on the untouched board page.
+- Known deviation: a header + delimiter row with no body row stays a paragraph (the ticket requires 1+ body rows), locked by the `malformed pipe lines stay plain paragraphs` case.
