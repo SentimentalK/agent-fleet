@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,18 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envInt64(key string, fallback int64, min, max int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < min || v > max {
+		return fallback
+	}
+	return v
 }
 
 func envBool(key string) bool {
@@ -48,7 +61,17 @@ func main() {
 		SessionTTLDays: server.ParseSessionTTLDays(os.Getenv("FLEET_SESSION_TTL_DAYS")),
 	}
 
-	st, err := store.New(cfg.DataDir)
+	mediaCfg := store.DefaultMediaConfig()
+	mediaCfg.QuotaBytes = envInt64("FLEET_MEDIA_QUOTA_BYTES", mediaCfg.QuotaBytes, 0, 1<<40)
+	mediaCfg.MaxFileBytes = envInt64("FLEET_MEDIA_MAX_FILE_BYTES", mediaCfg.MaxFileBytes, 64<<10, 20<<20)
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FLEET_MEDIA_EVICTION_POLICY"))) {
+	case store.MediaPolicyReject:
+		mediaCfg.EvictionPolicy = store.MediaPolicyReject
+	default:
+		mediaCfg.EvictionPolicy = store.MediaPolicyEvict
+	}
+
+	st, err := store.New(cfg.DataDir, mediaCfg)
 	if err != nil {
 		log.Fatalf("fleet-board: init store: %v", err)
 	}
@@ -73,6 +96,8 @@ func main() {
 		if cfg.IngestToken == "" {
 			log.Printf("fleet-board: FLEET_INGEST_TOKEN is unset; ingest routes fail closed with 503")
 		}
+		log.Printf("fleet-board: media quota=%d bytes max_file=%d bytes eviction=%s",
+			mediaCfg.QuotaBytes, mediaCfg.MaxFileBytes, mediaCfg.EvictionPolicy)
 		switch {
 		case cfg.UIToken != "":
 			log.Printf("fleet-board: UI token auth enabled; sessions last %d day(s)", cfg.SessionTTLDays)

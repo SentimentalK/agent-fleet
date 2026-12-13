@@ -147,6 +147,99 @@ type Item struct {
 	UpdatedAt      *string      `json:"updated_at"`
 	LastActivityAt *string      `json:"last_activity_at"`
 	ClosedAt       *string      `json:"closed_at"`
+
+	// Optional additive hints populated by sync_board.py v2. Zero values remain
+	// valid for older schema-v1 publishers.
+	CommentCount      int  `json:"comment_count,omitempty"`
+	ImageCount        int  `json:"image_count,omitempty"`
+	HasDeliveryReport bool `json:"has_delivery_report,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Item detail (schema v1) — per-ticket timeline, delivery report and media.
+// ---------------------------------------------------------------------------
+
+// MediaRef is one screenshot attachment. Local filesystem paths are never part
+// of this wire type.
+type MediaRef struct {
+	SHA256    string `json:"sha256"`
+	Name      string `json:"name"`
+	MIME      string `json:"mime,omitempty"`
+	Bytes     int64  `json:"bytes"`
+	Available bool   `json:"available"`
+	Note      string `json:"note,omitempty"`
+}
+
+// AskQuestion is one approval prompt with its selectable options.
+type AskQuestion struct {
+	Prompt      string   `json:"prompt"`
+	Options     []string `json:"options"`
+	Recommended *int     `json:"recommended,omitempty"`
+}
+
+// AskBlock is the approval request payload attached to a commented event.
+type AskBlock struct {
+	Context   string        `json:"context,omitempty"`
+	Questions []AskQuestion `json:"questions"`
+}
+
+// ItemEvent is one normalized entry in a ticket's activity timeline.
+type ItemEvent struct {
+	ID         string     `json:"id"`
+	Kind       string     `json:"kind"`
+	ActorKind  string     `json:"actor_kind"`
+	ActorLabel string     `json:"actor_label"`
+	At         *string    `json:"at"`
+	Text       string     `json:"text,omitempty"`
+	StatusFrom string     `json:"status_from,omitempty"`
+	StatusTo   string     `json:"status_to,omitempty"`
+	Cause      string     `json:"cause,omitempty"`
+	Links      []string   `json:"links,omitempty"`
+	Images     []MediaRef `json:"images,omitempty"`
+	Ask        *AskBlock  `json:"ask,omitempty"`
+	AnswersID  string     `json:"answers_id,omitempty"`
+	Skipped    []string   `json:"skipped,omitempty"`
+}
+
+// DeliveryReport is the deterministically pinned plain-language report.
+type DeliveryReport struct {
+	Source      string     `json:"source"`
+	EventID     string     `json:"event_id,omitempty"`
+	AuthorLabel string     `json:"author_label"`
+	At          *string    `json:"at"`
+	Body        string     `json:"body"`
+	Images      []MediaRef `json:"images,omitempty"`
+}
+
+// Reference is one clickable external link extracted from a ticket.
+type Reference struct {
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+// ItemDetail is the rich per-ticket payload stored at
+// details/<host_id>/<number>.json.
+type ItemDetail struct {
+	SchemaVersion  int             `json:"schema_version"`
+	HostID         string          `json:"host_id"`
+	UID            string          `json:"uid"`
+	Number         int             `json:"number"`
+	Version        int             `json:"version"`
+	FetchedAtUTC   string          `json:"fetched_at_utc"`
+	DeliveryReport *DeliveryReport `json:"delivery_report"`
+	References     []Reference     `json:"references"`
+	Media          []MediaRef      `json:"media"`
+	Events         []ItemEvent     `json:"events"`
+}
+
+// ItemDetailResponse merges live board state with stored detail.
+type ItemDetailResponse struct {
+	SchemaVersion   int         `json:"schema_version"`
+	GeneratedAtUTC  string      `json:"generated_at_utc"`
+	DetailAvailable bool        `json:"detail_available"`
+	Item            BoardItem   `json:"item"`
+	Detail          *ItemDetail `json:"detail"`
 }
 
 // HostSnapshot is the per-host payload stored at hosts/<host_id>.json.
@@ -455,6 +548,9 @@ func ValidateSnapshot(s *HostSnapshot) error {
 		if it.Version < 0 {
 			return fmt.Errorf("%s.version must be >= 0", prefix)
 		}
+		if it.CommentCount < 0 || it.ImageCount < 0 {
+			return fmt.Errorf("%s comment/image hints must be >= 0", prefix)
+		}
 		if err := checkOptionalTime(prefix+".created_at", it.CreatedAt); err != nil {
 			return err
 		}
@@ -677,6 +773,218 @@ func ValidateRadar(r *Radar) error {
 			if _, err := time.Parse("2006-01-02", s.CheckedAt); err != nil {
 				return fmt.Errorf("%s.checked_at must be YYYY-MM-DD", p)
 			}
+		}
+	}
+	return nil
+}
+
+var (
+	sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	mimeSet  = map[string]bool{
+		"image/png":  true,
+		"image/jpeg": true,
+		"image/webp": true,
+		"image/gif":  true,
+	}
+)
+
+// ValidSHA256 reports whether raw is a lowercase 64-character hex digest.
+func ValidSHA256(raw string) bool { return sha256Re.MatchString(raw) }
+
+func validMediaRef(label string, m MediaRef) error {
+	if len(m.Name) > 120 {
+		return fmt.Errorf("%s.name must be <= 120 characters", label)
+	}
+	if len(m.Note) > 160 {
+		return fmt.Errorf("%s.note must be <= 160 characters", label)
+	}
+	if m.Bytes < 0 {
+		return fmt.Errorf("%s.bytes must be >= 0", label)
+	}
+	if m.Available {
+		if !ValidSHA256(m.SHA256) {
+			return fmt.Errorf("%s.sha256 is invalid for an available attachment", label)
+		}
+		if m.MIME != "" && !mimeSet[m.MIME] {
+			return fmt.Errorf("%s.mime is not an allowed image type", label)
+		}
+	}
+	return nil
+}
+
+// NormalizeItemDetail canonicalizes slice shapes and drops unusable
+// references. It never trusts client-provided URLs.
+func NormalizeItemDetail(d *ItemDetail) {
+	if d.References == nil {
+		d.References = []Reference{}
+	}
+	refs := make([]Reference, 0, len(d.References))
+	seen := make(map[string]bool, len(d.References))
+	for _, ref := range d.References {
+		if !ValidHTTPURL(ref.URL) || ref.Kind == "" {
+			continue
+		}
+		if seen[ref.URL] {
+			continue
+		}
+		seen[ref.URL] = true
+		if ref.Label == "" {
+			ref.Label = ref.URL
+		}
+		refs = append(refs, ref)
+	}
+	d.References = refs
+	if d.Media == nil {
+		d.Media = []MediaRef{}
+	}
+	if d.Events == nil {
+		d.Events = []ItemEvent{}
+	}
+	for i := range d.Events {
+		ev := &d.Events[i]
+		if ev.Ask != nil {
+			if ev.Ask.Questions == nil {
+				ev.Ask.Questions = []AskQuestion{}
+			}
+			for j := range ev.Ask.Questions {
+				q := &ev.Ask.Questions[j]
+				if q.Options == nil {
+					q.Options = []string{}
+				}
+				if q.Recommended != nil && (*q.Recommended < 0 || *q.Recommended >= len(q.Options)) {
+					q.Recommended = nil
+				}
+			}
+		}
+		if ev.Images == nil {
+			ev.Images = nil
+		}
+	}
+	if d.DeliveryReport != nil && d.DeliveryReport.Images == nil {
+		d.DeliveryReport.Images = nil
+	}
+}
+
+// ValidateItemDetail enforces the schema-v1 rich-detail contract.
+func ValidateItemDetail(d *ItemDetail) error {
+	if d.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("schema_version must be %d", SchemaVersion)
+	}
+	if !ValidHostID(d.HostID) {
+		return fmt.Errorf("host_id must match ^[a-z0-9][a-z0-9_-]{0,31}$")
+	}
+	if strings.TrimSpace(d.UID) == "" || len(d.UID) > 128 {
+		return fmt.Errorf("uid must be 1..128 characters")
+	}
+	if d.Number < 1 || d.Number > 9999999999 {
+		return fmt.Errorf("number must be in 1..9999999999")
+	}
+	if d.Version < 0 {
+		return fmt.Errorf("version must be >= 0")
+	}
+	if err := checkTime("fetched_at_utc", d.FetchedAtUTC); err != nil {
+		return err
+	}
+	if len(d.Events) > 500 {
+		return fmt.Errorf("too many events")
+	}
+	if len(d.References) > 200 {
+		return fmt.Errorf("too many references")
+	}
+	if len(d.Media) > 100 {
+		return fmt.Errorf("too many media entries")
+	}
+	for i, m := range d.Media {
+		if err := validMediaRef(fmt.Sprintf("media[%d]", i), m); err != nil {
+			return err
+		}
+	}
+	if d.DeliveryReport != nil {
+		dr := d.DeliveryReport
+		switch dr.Source {
+		case "comment", "close_note", "dispatch_report":
+		default:
+			return fmt.Errorf("delivery_report.source is invalid")
+		}
+		if len(dr.Body) > 32000 {
+			return fmt.Errorf("delivery_report.body is too long")
+		}
+		if len(dr.AuthorLabel) > 128 {
+			return fmt.Errorf("delivery_report.author_label is too long")
+		}
+		if err := checkOptionalTime("delivery_report.at", dr.At); err != nil {
+			return err
+		}
+		if len(dr.Images) > 100 {
+			return fmt.Errorf("delivery_report has too many images")
+		}
+		for i, m := range dr.Images {
+			if err := validMediaRef(fmt.Sprintf("delivery_report.images[%d]", i), m); err != nil {
+				return err
+			}
+		}
+	}
+	for i, ref := range d.References {
+		p := fmt.Sprintf("references[%d]", i)
+		if len(ref.Kind) > 32 || len(ref.Label) > 500 {
+			return fmt.Errorf("%s has an overlong field", p)
+		}
+		if !ValidHTTPURL(ref.URL) {
+			return fmt.Errorf("%s.url must be an absolute http(s) URL", p)
+		}
+	}
+	for i := range d.Events {
+		ev := &d.Events[i]
+		p := fmt.Sprintf("events[%d]", i)
+		if strings.TrimSpace(ev.ID) == "" || len(ev.ID) > 64 {
+			return fmt.Errorf("%s.id must be 1..64 characters", p)
+		}
+		if strings.TrimSpace(ev.Kind) == "" || len(ev.Kind) > 32 {
+			return fmt.Errorf("%s.kind must be 1..32 characters", p)
+		}
+		if len(ev.ActorKind) > 16 || len(ev.ActorLabel) > 128 {
+			return fmt.Errorf("%s actor fields are too long", p)
+		}
+		if len(ev.Text) > 32000 {
+			return fmt.Errorf("%s.text is too long", p)
+		}
+		if len(ev.StatusFrom) > 32 || len(ev.StatusTo) > 32 || len(ev.Cause) > 64 {
+			return fmt.Errorf("%s status fields are too long", p)
+		}
+		if err := checkOptionalTime(p+".at", ev.At); err != nil {
+			return err
+		}
+		if len(ev.Links) > 200 {
+			return fmt.Errorf("%s has too many links", p)
+		}
+		if len(ev.Images) > 100 {
+			return fmt.Errorf("%s has too many images", p)
+		}
+		for j, m := range ev.Images {
+			if err := validMediaRef(fmt.Sprintf("%s.images[%d]", p, j), m); err != nil {
+				return err
+			}
+		}
+		if ev.Ask != nil {
+			if len(ev.Ask.Context) > 4000 || len(ev.Ask.Questions) > 20 {
+				return fmt.Errorf("%s.ask is out of range", p)
+			}
+			for j, q := range ev.Ask.Questions {
+				if len(q.Prompt) > 2000 || len(q.Options) > 20 {
+					return fmt.Errorf("%s.ask.questions[%d] is out of range", p, j)
+				}
+				for _, opt := range q.Options {
+					if len(opt) > 500 {
+						return fmt.Errorf("%s.ask.questions[%d] option is too long", p, j)
+					}
+				}
+				if q.Recommended != nil && (*q.Recommended < 0 || *q.Recommended >= len(q.Options)) {
+					return fmt.Errorf("%s.ask.questions[%d].recommended is out of range", p, j)
+				}
+			}
+		}
+		if len(ev.AnswersID) > 64 || len(ev.Skipped) > 20 {
+			return fmt.Errorf("%s answer fields are out of range", p)
 		}
 	}
 	return nil
