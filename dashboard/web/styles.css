@@ -791,10 +791,6 @@ p {
   letter-spacing: 0.04em;
 }
 
-.delivery-body {
-  font-size: 0.9375rem;
-}
-
 .md {
   overflow-wrap: anywhere;
 }
@@ -866,6 +862,148 @@ p {
   border: 0;
   border-top: 1px solid var(--border);
   margin: 0.9rem 0;
+}
+
+.md-table-wrap {
+  margin: 0.75rem 0;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.md-table th,
+.md-table td {
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  min-width: 5rem;
+}
+
+.md-table th + th,
+.md-table td + td {
+  border-left: 1px solid var(--border);
+}
+
+.md-table thead th {
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 0.8125rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.md-table td code {
+  white-space: nowrap;
+}
+
+.md-table .md-align-left {
+  text-align: left;
+}
+
+.md-table .md-align-center {
+  text-align: center;
+}
+
+.md-table .md-align-right {
+  text-align: right;
+}
+
+.delivery-body {
+  font-size: 0.9375rem;
+  line-height: 1.62;
+}
+
+.delivery-body > :first-child {
+  margin-top: 0;
+}
+
+.delivery-body h3 {
+  margin: 1.35rem 0 0.5rem;
+}
+
+.delivery-body h4 {
+  margin: 1.05rem 0 0.35rem;
+}
+
+.delivery-body h5 {
+  margin: 0.85rem 0 0.3rem;
+}
+
+.delivery-body p {
+  margin: 0.55rem 0;
+}
+
+.delivery-body ul,
+.delivery-body ol {
+  margin: 0.5rem 0;
+  padding-left: 1.45rem;
+}
+
+.delivery-body li {
+  margin: 0.3rem 0;
+}
+
+.delivery-body li ul,
+.delivery-body li ol {
+  margin: 0.2rem 0;
+}
+
+.delivery-body .md-code {
+  margin: 0.7rem 0;
+  padding: 0.8rem 0.9rem;
+  line-height: 1.55;
+  max-height: 26rem;
+}
+
+.delivery-body blockquote {
+  margin: 0.7rem 0;
+  padding: 0.3rem 0.9rem;
+}
+
+.delivery-body hr {
+  margin: 1.2rem 0;
+}
+
+.delivery-body .md-table-wrap {
+  margin: 0.8rem 0;
+}
+
+.delivery-body .md-table {
+  font-size: 0.84375rem;
+}
+
+@media (max-width: 767px) {
+  .delivery-body h3 {
+    margin: 1.1rem 0 0.45rem;
+  }
+
+  .delivery-body .md-code {
+    padding: 0.65rem 0.75rem;
+  }
+
+  .delivery-body .md-table {
+    font-size: 0.8125rem;
+  }
+
+  .md-table th,
+  .md-table td {
+    padding: 0.4rem 0.55rem;
+  }
 }
 
 .gallery-grid {
@@ -1753,6 +1891,7 @@ body.lightbox-open {
     display: flex;
     flex-direction: column;
     gap: 0;
+    align-items: stretch;
   }
 
   .item-main,
