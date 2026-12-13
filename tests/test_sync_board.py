@@ -74,8 +74,26 @@ class UrlTests(unittest.TestCase):
             "ftp://example.com/x",
             "https://",
             "https://example.com/a b",
+            "https://example.com\\n",
+            "https://example.com\\",
+            "https://exa\\mple.com",
         ):
             self.assertIsNone(sync_board.sanitize_url(value), value)
+
+    def test_bare_url_stops_at_literal_backslash_n(self) -> None:
+        snippet = 'print("URL: https://example.com\\n")'
+        self.assertEqual(sync_board.extract_urls(snippet), ["https://example.com"])
+        item = raw_item(description=snippet)
+        self.assertEqual(
+            [ref["url"] for ref in sync_board.build_references(item, [])],
+            ["https://example.com"],
+        )
+
+    def test_extract_urls_trims_brackets_and_parens(self) -> None:
+        self.assertEqual(
+            sync_board.extract_urls("see (https://example.com/a) and [https://example.com/b]"),
+            ["https://example.com/a", "https://example.com/b"],
+        )
 
 
 class HostIdTests(unittest.TestCase):
@@ -559,6 +577,97 @@ class DeliveryReportTests(unittest.TestCase):
         )
         self.assertEqual(dispatch["source"], "dispatch_report")
         self.assertEqual(dispatch["body"], "Worker report body")
+
+
+class Utf8ByteLimitTests(unittest.TestCase):
+    def test_long_cjk_label_truncates_within_500_bytes(self) -> None:
+        ref = sync_board.classify_reference("https://example.com/path", "标" * 400)
+        self.assertLessEqual(len(ref["label"].encode("utf-8")), 500)
+        self.assertTrue(ref["label"])
+
+    def test_long_cjk_event_text_and_uid_fit_go_caps(self) -> None:
+        text = "长" * 20000
+        show = show_result(events=[detail_event(text=text)], uid="u" * 200)
+        detail, _local = sync_board.normalize_item_detail(show, show, host_id="workstation-a")
+        self.assertLessEqual(len(detail["uid"].encode("utf-8")), 128)
+        self.assertLessEqual(len(detail["events"][0]["text"].encode("utf-8")), 32000)
+        self.assertTrue(detail["events"][0]["text"].endswith("长"))
+
+    def test_long_cjk_media_name_keeps_extension_within_120_bytes(self) -> None:
+        name = sync_board.sanitize_media_name("截" * 200 + ".png")
+        self.assertLessEqual(len(name.encode("utf-8")), 120)
+        self.assertTrue(name.endswith(".png"))
+        self.assertTrue(name.startswith("截"))
+
+    def test_long_cjk_delivery_body_fits_32000_bytes(self) -> None:
+        item = raw_item(status="done", title="[agent-fleet] Ship it")
+        event = detail_event(kind="commented", text="## 交付汇报\n" + "证" * 20000)
+        event["actor"] = {"kind": "bot"}
+        event["actor_kind"] = "bot"
+        event["actor_label"] = "Bot"
+        show = show_result(events=[event], status="done")
+        detail, _local = sync_board.normalize_item_detail(show, show, host_id="workstation-a")
+        self.assertIsNotNone(detail["delivery_report"])
+        self.assertLessEqual(len(detail["delivery_report"]["body"].encode("utf-8")), 32000)
+
+
+class CacheVersionMigrationTests(unittest.TestCase):
+    def test_stale_cache_version_is_discarded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "workstation-a.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "cache_version": 1,
+                        "host_id": "workstation-a",
+                        "items": {"10": cache_item(detail={"references": [{"url": "https://example.com\\n"}]})},
+                        "media_cache": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            warnings = []
+            cache = sync_board.load_cache(path, "workstation-a", warn=warnings.append)
+            self.assertEqual(cache["cache_version"], sync_board.CACHE_VERSION)
+            self.assertEqual(cache["items"], {})
+            self.assertTrue(warnings)
+
+
+class MediaCacheCleanupTests(unittest.TestCase):
+    def test_prune_only_unlinks_hash_named_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "workstation-a.json"
+            media_dir = Path(tmp) / "media"
+            media_dir.mkdir()
+            stale = media_dir / ("a" * 64 + ".webp")
+            stale.write_bytes(b"stale")
+            stale_png = media_dir / ("b" * 64 + ".png")
+            stale_png.write_bytes(b"stale")
+            kept_ref = media_dir / ("c" * 64 + ".webp")
+            kept_ref.write_bytes(b"live")
+            notes = media_dir / "notes.txt"
+            notes.write_text("keep me", encoding="utf-8")
+            wrong_name = media_dir / ("d" * 63 + ".webp")
+            wrong_name.write_bytes(b"keep")
+            uppercase = media_dir / ("E" * 64 + ".webp")
+            uppercase.write_bytes(b"keep")
+            cache = {
+                "cache_version": sync_board.CACHE_VERSION,
+                "host_id": "workstation-a",
+                "items": {
+                    "10": cache_item(
+                        local_media={"c" * 64: {"upload_path": str(kept_ref)}},
+                    )
+                },
+                "media_cache": {},
+            }
+            sync_board.prune_cache(cache, [raw_item(number=10)], cache_path)
+            self.assertFalse(stale.exists())
+            self.assertFalse(stale_png.exists())
+            self.assertTrue(kept_ref.exists())
+            self.assertTrue(notes.exists())
+            self.assertTrue(wrong_name.exists())
+            self.assertTrue(uppercase.exists())
 
 
 class ReferenceTests(unittest.TestCase):

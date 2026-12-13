@@ -53,7 +53,7 @@ DETAIL_MAX_EVENTS = 500
 DETAIL_MAX_REFERENCES = 200
 DETAIL_MAX_MEDIA = 100
 DETAIL_MAX_TEXT = 32000
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 DEFAULT_MEDIA_MAX_WIDTH = 1600
 DEFAULT_MEDIA_WEBP_QUALITY = 82
 DEFAULT_MEDIA_MAX_BYTES = 5 * 1024 * 1024
@@ -61,8 +61,9 @@ DEFAULT_MEDIA_MAX_BYTES = 5 * 1024 * 1024
 DELIVERY_HEADING_RE = re.compile(r"(?im)^#{1,4}\s*(delivery report|交付汇报)\b")
 DELIVERY_PART_MARKERS = ("①", "②", "③", "④", "⑤")
 DELIVERY_PART_WORDS = ("原始目标", "交付物", "客观证据", "遗留风险")
-URL_RE = re.compile(r"https?://[^\s<>\"'`]+")
-URL_TRAILING_PUNCT = ".,;:!?）)」』"
+URL_RE = re.compile(r"https?://[^\s<>\"'`\\]+")
+MEDIA_ARTIFACT_RE = re.compile(r"^[0-9a-f]{64}\.(?:webp|png|jpg|gif)$")
+URL_TRAILING_PUNCT = ".,;:!?)]}）)」』"
 IMAGE_MIMES = {
     "png": "image/png",
     "jpg": "image/jpeg",
@@ -109,10 +110,15 @@ def now_rfc3339() -> str:
 
 
 def sanitize_url(value: Any) -> Optional[str]:
+    """Return an absolute http(s) URL that Go's model.ValidHTTPURL also accepts.
+
+    Go's url.Parse rejects backslashes in the host name and control characters
+    anywhere, so both are rejected here before a URL can reach the wire.
+    """
     if not isinstance(value, str):
         return None
     raw = value.strip()
-    if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+    if not raw or "\\" in raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         return None
     try:
         parsed = urllib.parse.urlsplit(raw)
@@ -120,7 +126,22 @@ def sanitize_url(value: Any) -> Optional[str]:
         return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
+    if not parsed.hostname:
+        return None
     return raw
+
+
+def clip_bytes(text: Any, limit: int) -> str:
+    """Truncate to a UTF-8 byte budget without splitting a multibyte character.
+
+    Go caps model strings with len(), which is bytes; slicing Python str by
+    characters lets CJK text exceed those caps and trigger HTTP 400.
+    """
+    raw = str(text or "")
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= limit:
+        return raw
+    return encoded[: max(0, limit)].decode("utf-8", errors="ignore")
 
 
 def text_of(value: Any) -> Optional[str]:
@@ -292,9 +313,9 @@ def normalize_link(
         started = ms_to_rfc3339(worker.get("startedAt") or worker.get("started_at"))
     report_subject, report_body = _normalize_report(raw)
     link = {
-        "kind": kind or "link",
-        "ref": ref,
-        "title": text_of(raw.get("title")) or ref,
+        "kind": clip_bytes(kind or "link", 32),
+        "ref": clip_bytes(ref, 512),
+        "title": clip_bytes(text_of(raw.get("title")) or ref, 500),
         "url": url,
         "state": text_of(raw.get("state")) or (text_of(worker.get("state")) if worker else None),
         "is_live": is_live,
@@ -360,7 +381,7 @@ def infer_projects(
                 if parts:
                     projects.append(parts[1])
 
-    cleaned = sorted({p.strip().lower() for p in projects if p and p.strip()})
+    cleaned = sorted({clip_bytes(p.strip().lower(), 64) for p in projects if p and p.strip()})
     return cleaned or ["general"]
 
 
@@ -446,8 +467,8 @@ def normalize_item(
                     continue
                 comments.append(
                     {
-                        "author": text_of(comment.get("author")) or text_of(comment.get("actor")) or "unknown",
-                        "body": body,
+                        "author": clip_bytes(text_of(comment.get("author")) or text_of(comment.get("actor")) or "unknown", 128),
+                        "body": clip_bytes(body, 4000),
                         "created_at": ms_to_rfc3339(comment.get("createdAt") or comment.get("created_at")),
                     }
                 )
@@ -465,11 +486,11 @@ def normalize_item(
         version = 0
 
     return {
-        "uid": uid,
+        "uid": clip_bytes(uid, 128),
         "number": max(0, number),
-        "title": title,
-        "description": text_of(raw.get("description")) or "",
-        "done_means": text_of(raw.get("doneMeans") or raw.get("done_means")) or "",
+        "title": clip_bytes(title, 500),
+        "description": clip_bytes(text_of(raw.get("description")) or "", 20000),
+        "done_means": clip_bytes(text_of(raw.get("doneMeans") or raw.get("done_means")) or "", 5000),
         "status": status,
         "projects": infer_projects(raw, project_rules),
         "question": question,
@@ -631,12 +652,12 @@ def sanitize_media_name(raw: Any, fallback: str = "attachment") -> str:
     text = str(raw or "").replace("\\", "/").split("/")[-1].strip()
     text = "".join(ch for ch in text if ord(ch) >= 0x20 and ch not in '";')
     text = text.strip(". ")
-    if len(text) > 120:
+    if len(text.encode("utf-8")) > 120:
         stem, dot, ext = text.rpartition(".")
-        if dot and len(ext) <= 16:
-            text = stem[: 120 - len(ext) - 1] + "." + ext
+        if dot and len(ext.encode("utf-8")) <= 16:
+            text = clip_bytes(stem, 120 - len(ext.encode("utf-8")) - 1) + "." + ext
         else:
-            text = text[:120]
+            text = clip_bytes(text, 120)
         text = text.strip(". ")
     return text or fallback
 
@@ -879,7 +900,7 @@ def _int_or(value: Any, fallback: int = 0) -> int:
 
 
 def _clip(text: Optional[str], limit: int = DETAIL_MAX_TEXT) -> str:
-    return (text or "")[:limit]
+    return clip_bytes(text, limit)
 
 
 def normalize_actor(actor: Any, bot_name: str, owner_name: str) -> Tuple[str, str]:
@@ -887,12 +908,12 @@ def normalize_actor(actor: Any, bot_name: str, owner_name: str) -> Tuple[str, st
         return "unknown", "Unknown"
     kind = str(actor.get("kind") or "unknown").lower()
     if kind == "bot":
-        return "bot", owner_name or bot_name or "Bot"
+        return "bot", clip_bytes(owner_name or bot_name or "Bot", 128)
     if kind == "owner":
         return "owner", "Owner"
     if kind == "orca":
         return "orca", "Orca"
-    return kind[:16], kind.capitalize() or "Unknown"
+    return clip_bytes(kind, 16), clip_bytes(kind.capitalize() or "Unknown", 128)
 
 
 def normalize_ask(raw: Any) -> Optional[Dict[str, Any]]:
@@ -913,7 +934,7 @@ def normalize_ask(raw: Any) -> Optional[Dict[str, Any]]:
                     else:
                         label = text_of(option)
                     if label:
-                        options.append(label[:500])
+                        options.append(clip_bytes(label, 500))
             recommended = question.get("recommended")
             recommended_int: Optional[int]
             if isinstance(recommended, bool) or recommended is None:
@@ -926,8 +947,8 @@ def normalize_ask(raw: Any) -> Optional[Dict[str, Any]]:
             if recommended_int is not None and not 0 <= recommended_int < len(options):
                 recommended_int = None
             prompt = text_of(question.get("prompt")) or ""
-            questions.append({"prompt": prompt[:2000], "options": options, "recommended": recommended_int})
-    return {"context": _clip(text_of(raw.get("context")) or "", 4000), "questions": questions}
+            questions.append({"prompt": clip_bytes(prompt, 2000), "options": options, "recommended": recommended_int})
+    return {"context": clip_bytes(text_of(raw.get("context")) or "", 4000), "questions": questions}
 
 
 def extract_urls(text: str) -> List[str]:
@@ -957,13 +978,13 @@ def classify_reference(url: str, label_hint: Optional[str] = None, kind_hint: Op
     if parsed.netloc.lower() == "github.com":
         parts = [part for part in parsed.path.split("/") if part]
         if len(parts) >= 4 and parts[2] == "pull":
-            return {"kind": "github_pr", "label": f"{parts[0]}/{parts[1]}#{parts[3]}", "url": safe}
+            return {"kind": "github_pr", "label": clip_bytes(f"{parts[0]}/{parts[1]}#{parts[3]}", 500), "url": safe}
         if len(parts) >= 4 and parts[2] == "commit":
-            return {"kind": "github_commit", "label": f"{parts[0]}/{parts[1]}@{parts[3][:7]}", "url": safe}
+            return {"kind": "github_commit", "label": clip_bytes(f"{parts[0]}/{parts[1]}@{parts[3][:7]}", 500), "url": safe}
         if len(parts) >= 5 and parts[2] == "releases" and parts[3] == "tag":
-            return {"kind": "github_tag", "label": f"{parts[0]}/{parts[1]}@{'/'.join(parts[4:])}", "url": safe}
+            return {"kind": "github_tag", "label": clip_bytes(f"{parts[0]}/{parts[1]}@{'/'.join(parts[4:])}", 500), "url": safe}
     kind = "live_url" if kind_hint == "live_url" else "url"
-    label = (label_hint or safe)[:500]
+    label = clip_bytes(label_hint or safe, 500)
     return {"kind": kind, "label": label, "url": safe}
 
 
@@ -1029,7 +1050,7 @@ def build_delivery_report(item: Mapping[str, Any], events: Sequence[Mapping[str,
             return {
                 "source": "comment",
                 "event_id": event.get("id") or "",
-                "author_label": event.get("actor_label") or "Bot",
+                "author_label": clip_bytes(event.get("actor_label") or "Bot", 128),
                 "at": event.get("at"),
                 "body": _clip(event.get("text")),
                 "images": event.get("images") or [],
@@ -1041,7 +1062,7 @@ def build_delivery_report(item: Mapping[str, Any], events: Sequence[Mapping[str,
                 return {
                     "source": "comment",
                     "event_id": event.get("id") or "",
-                    "author_label": event.get("actor_label") or "Bot",
+                    "author_label": clip_bytes(event.get("actor_label") or "Bot", 128),
                     "at": event.get("at"),
                     "body": _clip(event.get("text")),
                     "images": event.get("images") or [],
@@ -1064,7 +1085,7 @@ def build_delivery_report(item: Mapping[str, Any], events: Sequence[Mapping[str,
                 return {
                     "source": "dispatch_report",
                     "event_id": "",
-                    "author_label": text_of(link.get("agent")) or subject or "Worker",
+                    "author_label": clip_bytes(text_of(link.get("agent")) or subject or "Worker", 128),
                     "at": ms_to_rfc3339(link.get("settledAt") or link.get("settled_at")),
                     "body": _clip(body),
                     "images": [],
@@ -1094,9 +1115,9 @@ def normalize_events(
             continue
         data = raw.get("data") if isinstance(raw.get("data"), Mapping) else {}
         actor_kind, actor_label = normalize_actor(raw.get("actor"), bot_name, owner_name)
-        kind = str(raw.get("kind") or "unknown")[:32]
+        kind = clip_bytes(raw.get("kind") or "unknown", 32)
         event: Dict[str, Any] = {
-            "id": (str(raw.get("id") or f"e{index + 1}")[:64]),
+            "id": clip_bytes(str(raw.get("id") or f"e{index + 1}"), 64),
             "kind": kind,
             "actor_kind": actor_kind,
             "actor_label": actor_label,
@@ -1131,30 +1152,30 @@ def normalize_events(
                 event["ask"] = ask
             answers = data.get("answers")
             if isinstance(answers, str) and answers.strip():
-                event["answers_id"] = answers.strip()[:64]
+                event["answers_id"] = clip_bytes(answers.strip(), 64)
             skipped = data.get("skipped")
             if isinstance(skipped, list):
                 event["skipped"] = [(_clip(text_of(value), 500) or "") for value in skipped[:20] if text_of(value)]
         elif kind == "status":
-            event["status_from"] = str(data.get("from") or "")[:32]
-            event["status_to"] = str(data.get("to") or "")[:32]
+            event["status_from"] = clip_bytes(data.get("from"), 32)
+            event["status_to"] = clip_bytes(data.get("to"), 32)
             event["text"] = _clip(text_of(data.get("note")))
-            event["cause"] = str(data.get("cause") or "")[:64]
+            event["cause"] = clip_bytes(data.get("cause"), 64)
         elif kind == "linked":
             links: List[str] = []
             raw_links = data.get("links")
             if isinstance(raw_links, list):
-                links.extend(str(item)[:512] for item in raw_links if isinstance(item, (str, int)))
+                links.extend(clip_bytes(item, 512) for item in raw_links if isinstance(item, (str, int)))
             automations = data.get("automations")
             if isinstance(automations, list):
                 for automation in automations[:50]:
                     if isinstance(automation, Mapping) and automation.get("name"):
-                        links.append("automation:" + str(automation.get("name"))[:120])
+                        links.append(clip_bytes("automation:" + str(automation.get("name")), 512))
             if links:
                 event["links"] = links[:200]
         elif kind == "made":
             event["text"] = _clip(text_of(data.get("description")))
-            event["status_to"] = str(data.get("status") or "")[:32]
+            event["status_to"] = clip_bytes(data.get("status"), 32)
         elif kind == "wait_ended":
             event["text"] = _clip(text_of(data.get("name")) or "Wait ended")
         else:
@@ -1213,7 +1234,7 @@ def normalize_item_detail(
     detail = {
         "schema_version": DETAIL_SCHEMA_VERSION,
         "host_id": sanitize_host_id(host_id),
-        "uid": uid[:128],
+        "uid": clip_bytes(uid, 128),
         "number": max(1, number),
         "version": max(0, version),
         "fetched_at_utc": now_rfc3339(),
@@ -1350,11 +1371,14 @@ def prune_cache(cache: Dict[str, Any], raw_items: Sequence[Mapping[str, Any]], c
     artifact_dir = _media_artifact_dir(cache_path)
     if artifact_dir.is_dir():
         for artifact in artifact_dir.iterdir():
-            if artifact.is_file() and str(artifact) not in referenced_artifacts:
-                try:
-                    artifact.unlink()
-                except OSError:
-                    pass
+            if not MEDIA_ARTIFACT_RE.match(artifact.name) or not artifact.is_file():
+                continue
+            if str(artifact) in referenced_artifacts:
+                continue
+            try:
+                artifact.unlink()
+            except OSError:
+                pass
 
 
 def collect_media_refs(detail: Mapping[str, Any]) -> List[Mapping[str, Any]]:
