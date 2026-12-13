@@ -57,6 +57,15 @@ repos:
     reason: "Non-confidential game tool explicitly exempted by owner"
 """
 
+MOCK_COMPUTE = {
+    "local": {"host": "testhost", "status": "ok", "detail": ""},
+    "instabox": {"status": "missing", "detail": "instabox CLI not found"},
+    "modal": {"status": "missing", "detail": "modal CLI not found"},
+    "host_telemetry": {"status": "ok", "detail": ""},
+    "infisical": {"status": "ok", "detail": ""},
+    "gh": {"status": "ok", "detail": ""},
+}
+
 
 def run_probe(argv):
     stdout, stderr = io.StringIO(), io.StringIO()
@@ -69,6 +78,7 @@ def run_probe(argv):
             "run_orca_json",
             side_effect=[(MOCK_INSTALLED, None), (MOCK_ACCOUNTS, None)],
         ),
+        mock.patch.object(probe, "probe_compute_and_auth", return_value=MOCK_COMPUTE),
         redirect_stdout(stdout),
         redirect_stderr(stderr),
     ):
@@ -189,6 +199,44 @@ class VisibilityGateTests(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(data["repo"], "public")
         self.assertEqual(data["visibility_source"], "default_public_legacy")
+
+    def test_all_mode_with_repo_path_reports_visibility(self) -> None:
+        with (
+            mock.patch.object(probe, "git_origin_slug", return_value=("owner/confidential-paper", "")),
+            mock.patch.object(probe, "lookup_gh_visibility", return_value=(True, "gh visibility=private")),
+        ):
+            rc, out, _ = run_probe(["--all", "--repo-path", str(self.repo_path), "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["repo"], "private")
+        self.assertEqual(data["repo_visibility"], "private")
+        self.assertEqual(data["visibility_source"], "gh_verified")
+        self.assertEqual(data["repo_path"], str(self.repo_path.resolve()))
+        self.assertEqual(data["visibility_detail"], "gh visibility=private")
+        self.assertIn("installed_agents", data)
+        self.assertIn("compute", data)
+
+    def test_all_mode_prints_exemption_metadata(self) -> None:
+        registry = Path(self.tmp.name) / "repos.local.yaml"
+        registry.write_text(EXEMPTION_YAML, encoding="utf-8")
+        with (
+            mock.patch.object(probe, "git_origin_slug", return_value=("owner/example-game-tool", "")),
+            mock.patch.object(probe, "lookup_gh_visibility", side_effect=AssertionError("exemption must not need gh")),
+        ):
+            rc, out, _ = run_probe(
+                ["--all", "--repo-path", str(self.repo_path), "--repos-policy", str(registry)]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("repo: public visibility=private source=local_exemption", out)
+        self.assertIn(str(self.repo_path.resolve()), out)
+        self.assertIn("Non-confidential game tool", out)
+
+    def test_all_mode_rejects_missing_repo_path(self) -> None:
+        missing = Path(self.tmp.name) / "absent"
+        rc, out, err = run_probe(["--all", "--repo-path", str(missing)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("not a directory", err)
 
     def test_unexpected_repo_value_fails_closed_for_public_only(self) -> None:
         models_cfg = probe.load_yaml(REPO_ROOT / "policy" / "models.yaml")

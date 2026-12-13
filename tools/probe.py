@@ -2,7 +2,7 @@
 """On-the-fly live discovery and dispatch candidate selector for agent-fleet.
 
 Usage:
-  probe.py --all [--json]
+  probe.py --all [--repo <public|private> | --repo-path <path>] [--json]
   probe.py [--profile <pro|lite|brain>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private> | --repo-path <path>] [--json]
   probe.py --compute [--json]
 
@@ -1025,7 +1025,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "repo_path": None,
         "visibility_detail": "",
     }
-    if args.role or args.task_nature:
+    # Resolve repo provenance whenever the caller supplied repo intent, in
+    # routing and --all modes alike; otherwise --repo-path was silently dropped.
+    if args.repo or args.repo_path or args.role or args.task_nature:
         try:
             repo_ctx = resolve_repo_context(args.repo, args.repo_path, args.repos_policy)
         except ValueError as exc:
@@ -1113,6 +1115,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     compute = probe_compute_and_auth(compute_cfg)
     payload = {
         "installed_agents": sorted(installed) if installed is not None else None,
+        "repo": repo_vis,
+        "repo_visibility": repo_ctx["repo_visibility"],
+        "visibility_source": repo_ctx["visibility_source"],
+        "repo_path": repo_ctx["repo_path"],
+        "visibility_detail": repo_ctx["visibility_detail"],
         "plans": plan_states,
         "profiles": list((models_cfg.get("profiles") or {}).keys()),
         "profile_matrix": models_cfg.get("profile_matrix") or {},
@@ -1124,6 +1131,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(f"installed agents: {', '.join(payload['installed_agents']) if payload['installed_agents'] is not None else 'unknown'}")
+        repo_line = f"repo: {repo_vis} visibility={repo_ctx['repo_visibility']} source={repo_ctx['visibility_source']}"
+        if repo_ctx["repo_path"]:
+            repo_line += f" path={repo_ctx['repo_path']}"
+        if repo_ctx["visibility_detail"]:
+            repo_line += f" ({repo_ctx['visibility_detail']})"
+        print(repo_line)
         print(f"profiles: {', '.join(payload['profiles']) or 'none'}")
         print("plans:")
         for p in plan_states.values():

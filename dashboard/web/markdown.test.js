@@ -89,6 +89,28 @@ test("bare URL after fullwidth CJK punctuation renders as a link", () => {
   assert.equal(links[0].textContent, "https://example.com/x");
 });
 
+test("trailing CJK closing punctuation stays outside the link", () => {
+  const frag = markdown.render("（链接：https://example.com/x）");
+  const links = elements(frag, "a");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].href, "https://example.com/x");
+  assert.equal(links[0].textContent, "https://example.com/x");
+  assert.equal(frag.textContent, "（链接：https://example.com/x）");
+  assert.deepEqual(markdown.extractUrls("（链接：https://example.com/x）"), ["https://example.com/x"]);
+});
+
+test("fullwidth CJK closers terminate bare URLs at the boundary", () => {
+  const source = "见 https://example.com/a】 和 https://example.com/b， 以及（https://example.com/c）》";
+  const frag = markdown.render(source);
+  const links = elements(frag, "a");
+  assert.deepEqual(links.map((a) => a.textContent), [
+    "https://example.com/a",
+    "https://example.com/b",
+    "https://example.com/c",
+  ]);
+  assert.equal(frag.textContent, source);
+});
+
 test("same-indent sub-items are siblings in one nested list", () => {
   const frag = markdown.render("- a\n  - b\n  - c");
   const lists = frag.children.filter((node) => node.type === "ul" || node.type === "ol");

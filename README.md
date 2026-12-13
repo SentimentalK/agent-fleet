@@ -72,6 +72,8 @@ cp secrets/layout.local.example.yaml secrets/layout.local.yaml
 # Full live snapshot (installed agents, quotas/buckets, cooldowns, compute, auth)
 ./bin/fleet probe --all
 ./bin/fleet probe --all --json
+# Same snapshot with repo provenance (visibility source + exemption metadata)
+./bin/fleet probe --all --repo-path .
 
 # Pick ranked runnable dispatch candidates (public defaults to lite, private defaults to pro)
 ./bin/fleet probe --role Master --repo public

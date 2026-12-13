@@ -5,7 +5,9 @@
    Only absolute http(s) URLs become links. Images render as links, never <img>. */
 
 (function () {
-  const PUNCT = ".,;:!?)]}）)」』";
+  // Trailing punctuation trimmed off bare URLs: ASCII closers plus fullwidth
+  // CJK closers/terminators that commonly wrap a URL in prose.
+  const PUNCT = ".,;:!?)]}）)」』】》〉，。；！？：";
   const BARE_URL = /https?:\/\/[^\s<>"'`\\]+/;
 
   function safeUrl(raw) {
