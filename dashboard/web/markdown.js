@@ -5,12 +5,15 @@
    Only absolute http(s) URLs become links. Images render as links, never <img>. */
 
 (function () {
-  const PUNCT = ".,;:!?）)」』";
+  const PUNCT = ".,;:!?)]}）)」』";
+  const BARE_URL = /https?:\/\/[^\s<>"'`\\]+/;
 
   function safeUrl(raw) {
     if (typeof raw !== "string") return null;
     const value = raw.trim();
     if (!value) return null;
+    // Parity with Go's url.Parse: backslashes and whitespace are never URL text.
+    if (value.indexOf("\\") !== -1 || /\s/.test(value)) return null;
     try {
       const parsed = new URL(value);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
@@ -135,7 +138,7 @@
       if ((ch === "h" || ch === "H") && (s.slice(i, i + 7) === "http://" || s.slice(i, i + 8) === "https://")) {
         const before = i === 0 ? " " : s[i - 1];
         if (/\s|[（(\[<]/.test(before)) {
-          const match = /^https?:\/\/[^\s<>"'`]+/.exec(s.slice(i));
+          const match = /^https?:\/\/[^\s<>"'`\\]+/.exec(s.slice(i));
           if (match) {
             const candidate = trimBareUrl(match[0]);
             const href = safeUrl(candidate);
@@ -300,7 +303,7 @@
   function extractUrls(text) {
     const out = [];
     const seen = new Set();
-    const re = /https?:\/\/[^\s<>"'`]+/g;
+    const re = new RegExp(BARE_URL.source, "g");
     const raw = String(text || "");
     let match;
     while ((match = re.exec(raw)) !== null) {
