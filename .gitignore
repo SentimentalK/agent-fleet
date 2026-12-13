@@ -13,6 +13,7 @@ venv/
 
 # Host-specific & private local overlays (never committed)
 policy/*.local.yaml
+policy/repos.local.yaml
 secrets/*.local.yaml
 local/
 

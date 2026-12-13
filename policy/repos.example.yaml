@@ -1,0 +1,14 @@
+# Local repo confidentiality registry (EXAMPLE).
+#
+# Copy to policy/repos.local.yaml (gitignored) and list ONLY repos the owner has
+# explicitly classified as non-confidential. Everything else private stays
+# fail-closed: public_only plans (e.g. OpenCode Go / DeepSeek) are blocked.
+#
+# Keys may be an "owner/repo" GitHub slug (matched against the git origin
+# remote) or an absolute local repo path. This file is an example; never put
+# real personal repos, usernames, or hostnames in tracked files.
+repos:
+  "owner/example-game-tool":
+    visibility: private
+    allow_public_models: true
+    reason: "Non-confidential game tool explicitly exempted by owner"
