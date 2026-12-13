@@ -5,7 +5,9 @@
    Only absolute http(s) URLs become links. Images render as links, never <img>. */
 
 (function () {
-  const PUNCT = ".,;:!?)]}）)」』";
+  // Trailing punctuation trimmed off bare URLs: ASCII closers plus fullwidth
+  // CJK closers/terminators that commonly wrap a URL in prose.
+  const PUNCT = ".,;:!?)]}）)」』】》〉，。；！？：";
   const BARE_URL = /https?:\/\/[^\s<>"'`\\]+/;
 
   function safeUrl(raw) {
@@ -137,7 +139,8 @@
 
       if ((ch === "h" || ch === "H") && (s.slice(i, i + 7) === "http://" || s.slice(i, i + 8) === "https://")) {
         const before = i === 0 ? " " : s[i - 1];
-        if (/\s|[（(\[<]/.test(before)) {
+        // Whitespace, opening brackets, and fullwidth CJK punctuation are valid URL boundaries.
+        if (/\s|[（(\[<：。，；、]/.test(before)) {
           const match = /^https?:\/\/[^\s<>"'`\\]+/.exec(s.slice(i));
           if (match) {
             const candidate = trimBareUrl(match[0]);
@@ -179,10 +182,8 @@
   }
 
   function renderList(frag, lines) {
-    const first = LIST.exec(lines[0]);
-    const baseIndent = first ? first[1].length : 0;
-    const ordered = first ? /\d+\./.test(first[2]) : false;
-    const list = document.createElement(ordered ? "ol" : "ul");
+    // One level per indentation: same-indent sub-items share a single nested list.
+    const levels = []; // {indent, list, lastLi}
     let currentLi = null;
 
     for (const line of lines) {
@@ -195,24 +196,30 @@
         continue;
       }
       const indent = match[1].length;
-      const itemText = match[3];
-      if (indent > baseIndent + 1 && currentLi) {
-        let sub = currentLi.querySelector(":scope > ul, :scope > ol");
-        if (!sub) {
-          sub = document.createElement(ordered ? "ol" : "ul");
-          currentLi.appendChild(sub);
+      const ordered = /\d+\./.test(match[2]);
+      let level = levels.find((lvl) => lvl.indent === indent);
+      if (!level) {
+        const parent = levels.filter((lvl) => lvl.indent < indent).pop();
+        if (parent && indent > parent.indent + 1 && parent.lastLi) {
+          const list = document.createElement(ordered ? "ol" : "ul");
+          parent.lastLi.appendChild(list);
+          level = { indent, list, lastLi: null };
+        } else if (parent) {
+          // Indentation too small to nest: treat as a sibling at the parent level.
+          level = parent;
+        } else {
+          const list = document.createElement(ordered ? "ol" : "ul");
+          frag.appendChild(list);
+          level = { indent, list, lastLi: null };
         }
-        const subLi = document.createElement("li");
-        appendInline(subLi, itemText);
-        sub.appendChild(subLi);
-        currentLi = subLi;
-        continue;
       }
+      while (levels.length && levels[levels.length - 1].indent > level.indent) levels.pop();
+      if (levels.indexOf(level) === -1) levels.push(level);
       currentLi = document.createElement("li");
-      appendInline(currentLi, itemText);
-      list.appendChild(currentLi);
+      appendInline(currentLi, match[3]);
+      level.list.appendChild(currentLi);
+      level.lastLi = currentLi;
     }
-    frag.appendChild(list);
   }
 
   function render(text) {

@@ -2,9 +2,14 @@
 """On-the-fly live discovery and dispatch candidate selector for agent-fleet.
 
 Usage:
-  probe.py --all [--json]
-  probe.py [--profile <pro|lite|brain>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private>] [--json]
+  probe.py --all [--repo <public|private> | --repo-path <path>] [--json]
+  probe.py [--profile <pro|lite|brain>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private> | --repo-path <path>] [--json]
   probe.py --compute [--json]
+
+Privacy routing: --repo-path derives visibility from the git origin via `gh`
+(fail-closed to private when unverifiable). Private repos block public_only
+plans unless explicitly exempted in policy/repos.local.yaml (see
+policy/repos.example.yaml).
 
 Reads minimal static policies from policy/models.yaml and policy/compute.yaml,
 probes live host state (Orca installed agents, account quotas & Antigravity
@@ -19,10 +24,12 @@ import http.client
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,8 +47,11 @@ import cooldown as cooldown_mod  # noqa: E402
 
 DEFAULT_MODELS_POLICY = REPO_ROOT / "policy" / "models.yaml"
 DEFAULT_COMPUTE_POLICY = REPO_ROOT / "policy" / "compute.yaml"
+DEFAULT_REPOS_POLICY = REPO_ROOT / "policy" / "repos.local.yaml"
 DEFAULT_THRESHOLD = 95
 DEFAULT_SUBPROCESS_TIMEOUT = 5
+REPO_VISIBILITY_CACHE_TTL = 3600
+GITHUB_HOSTS = {"github.com", "www.github.com"}
 
 ACCOUNT_KEY_MAP = {
     "antigravity": "antigravity",
@@ -508,7 +518,7 @@ def resolve_candidates(
         if allowed_tiers and pstate["tier"] not in allowed_tiers:
             skipped.append({"entry": entry, "reason": f"tier '{pstate['tier']}' excluded by profile '{effective_profile}'"})
             continue
-        if repo_vis == "private" and pstate["allowed_repos"] != "all":
+        if repo_vis != "public" and pstate["allowed_repos"] != "all":
             skipped.append({"entry": entry, "reason": f"{pstate['allowed_repos']} plan disallowed for private repo"})
             continue
         if not pstate["available"]:
@@ -569,6 +579,241 @@ def _run_quick(cmd: List[str], timeout: int = DEFAULT_SUBPROCESS_TIMEOUT, discar
         return 124, "", f"timeout after {timeout}s"
     except OSError as exc:
         return 127, "", str(exc)
+
+
+class RepoVisibilityConflict(ValueError):
+    """Raised when --repo and --repo-path disagree on a confidential repo."""
+
+
+def repo_slug_from_remote(remote_url: str) -> Optional[str]:
+    """Extract 'owner/repo' from a GitHub origin URL; None for anything else."""
+    raw = (remote_url or "").strip()
+    if not raw:
+        return None
+    host = ""
+    path = ""
+    scp = re.match(r"^(?:[\w.-]+@)?([\w.-]+):(?!//)(.+)$", raw)
+    if scp:
+        host, path = scp.group(1), scp.group(2)
+    else:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme not in ("ssh", "git", "http", "https"):
+            return None
+        host = parsed.hostname or ""
+        path = parsed.path.lstrip("/")
+    if host.lower() not in GITHUB_HOSTS:
+        return None
+    path = path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 2:
+        return None
+    return f"{parts[0]}/{parts[1]}"
+
+
+def git_origin_slug(repo_path: Path, timeout: int = DEFAULT_SUBPROCESS_TIMEOUT) -> Tuple[Optional[str], str]:
+    rc, out, err = _run_quick(["git", "-C", str(repo_path), "remote", "get-url", "origin"], timeout=timeout)
+    if rc != 0:
+        return None, (err.strip() or out.strip() or f"git exit {rc}")
+    slug = repo_slug_from_remote(out.strip())
+    if slug is None:
+        return None, f"unsupported origin remote: {out.strip()}"
+    return slug, ""
+
+
+def load_repo_registry(path: Optional[Path]) -> Dict[str, Any]:
+    """Load the local (gitignored) exemption registry; missing/invalid -> no exemptions."""
+    if path is None:
+        return {}
+    policy_path = Path(path)
+    if not policy_path.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    repos = data.get("repos") if isinstance(data, dict) else None
+    return repos if isinstance(repos, dict) else {}
+
+
+def _normalize_repo_slug(value: str) -> str:
+    slug = value.strip().rstrip("/")
+    if slug.endswith(".git"):
+        slug = slug[:-4]
+    return slug.lower()
+
+
+def _registry_key_matches(key: str, repo_path: Path, slug: Optional[str]) -> bool:
+    text = key.strip()
+    if not text:
+        return False
+    if text.startswith(("/", "~", ".")):
+        try:
+            return Path(text).expanduser().resolve() == repo_path.expanduser().resolve()
+        except OSError:
+            return False
+    return slug is not None and _normalize_repo_slug(text) == _normalize_repo_slug(slug)
+
+
+def find_repo_entry(registry: Dict[str, Any], repo_path: Path, slug: Optional[str]) -> Optional[Dict[str, Any]]:
+    for key, entry in registry.items():
+        if isinstance(entry, dict) and _registry_key_matches(str(key), repo_path, slug):
+            return entry
+    return None
+
+
+def visibility_cache_path() -> Path:
+    env_dir = (os.environ.get("FLEET_STATE_DIR") or "").strip()
+    base = Path(env_dir).expanduser() if env_dir else cooldown_mod.default_state_dir(REPO_ROOT)
+    return base / "repo-visibility-cache.json"
+
+
+def _read_visibility_cache(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_visibility_cache(path: Path, cache: Dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def lookup_gh_visibility(slug: str, timeout: int = DEFAULT_SUBPROCESS_TIMEOUT, now: Optional[float] = None) -> Tuple[Optional[bool], str]:
+    """Return (is_private, detail) via `gh repo view` with a 1h local cache.
+
+    None means unverified; callers must fail closed to private.
+    """
+    now = time.time() if now is None else now
+    cache_file = visibility_cache_path()
+    cache = _read_visibility_cache(cache_file)
+    cached = cache.get(_normalize_repo_slug(slug))
+    if isinstance(cached, dict):
+        checked_at = cached.get("checked_at")
+        is_private = cached.get("is_private")
+        if (
+            isinstance(checked_at, (int, float))
+            and not isinstance(checked_at, bool)
+            and isinstance(is_private, bool)
+            and now - checked_at < REPO_VISIBILITY_CACHE_TTL
+        ):
+            return is_private, "cached gh repo view"
+
+    cli = shutil.which("gh")
+    if not cli:
+        return None, "gh CLI not found"
+    rc, out, err = _run_quick([cli, "repo", "view", slug, "--json", "isPrivate,visibility"], timeout=timeout)
+    if rc != 0:
+        lines = (err or out or f"exit {rc}").strip().splitlines()
+        return None, f"gh repo view failed: {lines[0] if lines else rc}"
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None, "gh repo view returned invalid JSON"
+    if not isinstance(data, dict):
+        return None, "gh repo view returned an unexpected payload"
+    is_private = data.get("isPrivate")
+    visibility = str(data.get("visibility") or "").strip().lower()
+    if isinstance(is_private, bool):
+        resolved = is_private or visibility in ("private", "internal")
+    elif visibility in ("public", "private", "internal"):
+        resolved = visibility != "public"
+    else:
+        return None, "gh repo view omitted visibility"
+    cache[_normalize_repo_slug(slug)] = {"is_private": resolved, "checked_at": now}
+    _write_visibility_cache(cache_file, cache)
+    return resolved, f"gh visibility={visibility or ('private' if resolved else 'public')}"
+
+
+def resolve_repo_context(
+    explicit_repo: Optional[str] = None,
+    repo_path: Optional[Path] = None,
+    repos_policy: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Resolve routing tier, actual visibility, and audit provenance.
+
+    --repo-path is fail-closed: an unverifiable repo is treated as private.
+    """
+    if repo_path is None:
+        if explicit_repo:
+            return {
+                "repo": explicit_repo,
+                "repo_visibility": explicit_repo,
+                "visibility_source": "explicit_flag",
+                "repo_path": None,
+                "visibility_detail": "--repo flag",
+            }
+        return {
+            "repo": "public",
+            "repo_visibility": "public",
+            "visibility_source": "default_public_legacy",
+            "repo_path": None,
+            "visibility_detail": "no --repo/--repo-path; legacy public default",
+        }
+
+    path = Path(repo_path).expanduser()
+    if not path.is_dir():
+        raise ValueError(f"--repo-path is not a directory: {path}")
+    path = path.resolve()
+    slug, remote_detail = git_origin_slug(path)
+    entry = find_repo_entry(load_repo_registry(repos_policy or DEFAULT_REPOS_POLICY), path, slug)
+
+    if entry is not None and entry.get("allow_public_models") is True:
+        visibility = str(entry.get("visibility") or "").strip().lower()
+        detail = str(entry.get("reason") or "local exemption")
+        if visibility not in ("public", "private"):
+            if slug:
+                gh_private, gh_detail = lookup_gh_visibility(slug, now=now)
+                visibility = "private" if gh_private is not False else "public"
+                detail = f"{detail}; {gh_detail}"
+            else:
+                visibility = "private"
+                detail = f"{detail}; {remote_detail or 'no GitHub origin remote'}"
+        return {
+            "repo": "private" if explicit_repo == "private" else "public",
+            "repo_visibility": visibility,
+            "visibility_source": "local_exemption",
+            "repo_path": str(path),
+            "visibility_detail": detail,
+        }
+
+    if slug is None:
+        visibility = "private"
+        source = "fail_closed_unverified"
+        detail = remote_detail or "no GitHub origin remote"
+    else:
+        gh_private, gh_detail = lookup_gh_visibility(slug, now=now)
+        if gh_private is None:
+            visibility = "private"
+            source = "fail_closed_unverified"
+            detail = gh_detail
+        else:
+            visibility = "private" if gh_private else "public"
+            source = "gh_verified"
+            detail = gh_detail
+
+    if explicit_repo == "public" and visibility != "public":
+        raise RepoVisibilityConflict(
+            f"conflicting repo visibility: --repo public but --repo-path {path} resolves to "
+            f"{visibility} ({source}: {detail})"
+        )
+
+    return {
+        "repo": explicit_repo or visibility,
+        "repo_visibility": visibility,
+        "visibility_source": source,
+        "repo_path": str(path),
+        "visibility_detail": detail,
+    }
 
 
 def probe_instabox(timeout: int = DEFAULT_SUBPROCESS_TIMEOUT) -> Dict[str, Any]:
@@ -737,7 +982,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--role", help="Routing role (e.g. Master, Conductor, 编码、测试、脚本)")
     ap.add_argument("--cognitive-tier", choices=("brain", "hands"), default=None, help="Cognitive tier axis: brain (frontier 0->1 thinking) or hands (spec-driven execution)")
     ap.add_argument("--task-nature", default=None, help="Task nature from policy task_natures (e.g. research, design, implement, gathering); implies cognitive tier and default role")
-    ap.add_argument("--repo", choices=("public", "private"), default="public")
+    ap.add_argument("--repo", choices=("public", "private"), default=None, help="Repo visibility flag (legacy; prefer --repo-path)")
+    ap.add_argument("--repo-path", type=Path, default=None, help="Local repo path; derives visibility via git origin + gh, fail-closed to private")
+    ap.add_argument("--repos-policy", type=Path, default=None, help="Local exemption registry (default policy/repos.local.yaml)")
     ap.add_argument("--threshold", type=int, default=None, help="Quota exhaustion threshold percent (default from policy)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     return ap
@@ -771,6 +1018,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("error: --cognitive-tier requires --role or --task-nature", file=sys.stderr)
         return 2
 
+    repo_ctx: Dict[str, Any] = {
+        "repo": "public",
+        "repo_visibility": "public",
+        "visibility_source": "default_public_legacy",
+        "repo_path": None,
+        "visibility_detail": "",
+    }
+    # Resolve repo provenance whenever the caller supplied repo intent, in
+    # routing and --all modes alike; otherwise --repo-path was silently dropped.
+    if args.repo or args.repo_path or args.role or args.task_nature:
+        try:
+            repo_ctx = resolve_repo_context(args.repo, args.repo_path, args.repos_policy)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    repo_vis = repo_ctx["repo"]
+
     orca = resolve_orca()
     inst_data, inst_err = run_orca_json(orca, "agent", "installed")
     acct_data, acct_err = run_orca_json(orca, "account", "list")
@@ -788,14 +1052,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 role_name=args.role,
                 task_nature=args.task_nature,
                 cognitive_tier=args.cognitive_tier,
-                repo_vis=args.repo,
+                repo_vis=repo_vis,
             )
             candidates, skipped = resolve_candidates(
                 models_cfg,
                 plan_states,
                 ctx["profile"],
                 ctx["role"],
-                args.repo,
+                repo_vis,
                 active_cooldowns=active_cooldowns,
                 threshold=args.threshold,
             )
@@ -806,7 +1070,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         payload = {
             "profile": ctx["profile"],
             "role": ctx["role"],
-            "repo": args.repo,
+            "repo": repo_vis,
+            "repo_visibility": repo_ctx["repo_visibility"],
+            "visibility_source": repo_ctx["visibility_source"],
+            "repo_path": repo_ctx["repo_path"],
+            "visibility_detail": repo_ctx["visibility_detail"],
             "candidates": candidates,
             "skipped": skipped,
             "active_cooldowns": list(active_cooldowns.values()),
@@ -820,7 +1088,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            header = f"profile={payload['profile']} role={payload['role']} repo={args.repo}"
+            header = f"profile={payload['profile']} role={payload['role']} repo={repo_vis}"
+            if repo_ctx["repo_path"]:
+                header += f" visibility={repo_ctx['repo_visibility']}({repo_ctx['visibility_source']})"
             if ctx["cognitive_tier"] is not None:
                 header += f" cognitive_tier={ctx['cognitive_tier']}({ctx['cognitive_tier_source']})"
                 if ctx["task_nature"]:
@@ -845,6 +1115,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     compute = probe_compute_and_auth(compute_cfg)
     payload = {
         "installed_agents": sorted(installed) if installed is not None else None,
+        "repo": repo_vis,
+        "repo_visibility": repo_ctx["repo_visibility"],
+        "visibility_source": repo_ctx["visibility_source"],
+        "repo_path": repo_ctx["repo_path"],
+        "visibility_detail": repo_ctx["visibility_detail"],
         "plans": plan_states,
         "profiles": list((models_cfg.get("profiles") or {}).keys()),
         "profile_matrix": models_cfg.get("profile_matrix") or {},
@@ -856,6 +1131,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(f"installed agents: {', '.join(payload['installed_agents']) if payload['installed_agents'] is not None else 'unknown'}")
+        repo_line = f"repo: {repo_vis} visibility={repo_ctx['repo_visibility']} source={repo_ctx['visibility_source']}"
+        if repo_ctx["repo_path"]:
+            repo_line += f" path={repo_ctx['repo_path']}"
+        if repo_ctx["visibility_detail"]:
+            repo_line += f" ({repo_ctx['visibility_detail']})"
+        print(repo_line)
         print(f"profiles: {', '.join(payload['profiles']) or 'none'}")
         print("plans:")
         for p in plan_states.values():
