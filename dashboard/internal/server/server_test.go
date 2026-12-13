@@ -289,6 +289,13 @@ func TestIndexAssetVersionsAndCacheHeaders(t *testing.T) {
 	}
 
 	for asset, token := range tokens {
+		served := doJSON(t, srv, http.MethodGet, asset, "", nil)
+		if served.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", asset, served.Code, served.Body.String())
+		}
+		if got := assetVersion(served.Body.Bytes()); got != token {
+			t.Errorf("assetVersion(served %s) = %q, want index token %q", asset, got, token)
+		}
 		cases := []struct {
 			query string
 			want  string
@@ -324,6 +331,32 @@ func TestIndexAssetVersionsAndCacheHeaders(t *testing.T) {
 		if !strings.Contains(itemBody, asset+"?v="+token) {
 			t.Errorf("item page is missing %s?v=%s", asset, token)
 		}
+	}
+}
+
+func TestAssetVersionDerivesFromBody(t *testing.T) {
+	hexPattern := regexp.MustCompile(`^[0-9a-f]{12}$`)
+	seen := map[string]string{}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty", ""},
+		{"css", "body{color:red}"},
+		{"css-whitespace", "body{color:red} "},
+		{"js", "renderBoard();"},
+	} {
+		version := assetVersion([]byte(tc.body))
+		if len(version) != 12 {
+			t.Errorf("assetVersion(%s) = %q, want 12 hex chars", tc.name, version)
+		}
+		if !hexPattern.MatchString(version) {
+			t.Errorf("assetVersion(%s) = %q, want lowercase hex", tc.name, version)
+		}
+		if other, ok := seen[version]; ok {
+			t.Errorf("assetVersion(%s) and assetVersion(%s) both hash to %q", tc.name, other, version)
+		}
+		seen[version] = tc.name
 	}
 }
 

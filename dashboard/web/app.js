@@ -33,6 +33,7 @@ const state = {
   radarLoading: false,
   filters: { host: null, project: "all", search: "", showCanceled: false },
   mobileStatus: "needs_you",
+  mobileStatusExplicit: false,
   doneExpanded: false,
   radarFilters: { tier: "all", privacy: "all", search: "", sortKey: "tier", sortDir: 1 },
   expandedModels: new Set(),
@@ -425,8 +426,8 @@ function currentStatusCounts() {
   return counts;
 }
 
-function pickDefaultMobileStatus(counts, storedStatus) {
-  if (typeof storedStatus === "string" && storedStatus !== "") return storedStatus;
+function pickDefaultMobileStatus(counts, storedStatus, explicit) {
+  if (explicit === true && STATUS_ORDER.includes(storedStatus)) return storedStatus;
   for (const status of STATUS_ORDER) {
     if (counts && counts[status] > 0) return status;
   }
@@ -523,6 +524,7 @@ function renderMobileStatus() {
     const count = visibleItemsForStatus(status).length;
     const btn = button(STATUS_LABELS[status] + " " + count, "mobile-tab" + (state.mobileStatus === status ? " is-active" : ""), () => {
       state.mobileStatus = status;
+      state.mobileStatusExplicit = true;
       mobileStatusPinned = true;
       renderBoard();
       saveBoardState();
@@ -535,7 +537,7 @@ function renderMobileStatus() {
 
 function renderBoard() {
   if (!mobileStatusPinned) {
-    state.mobileStatus = pickDefaultMobileStatus(currentStatusCounts(), null);
+    state.mobileStatus = pickDefaultMobileStatus(currentStatusCounts(), state.mobileStatus, state.mobileStatusExplicit);
     mobileStatusPinned = true;
   }
   renderHostStrip();
@@ -1631,6 +1633,7 @@ function saveBoardState() {
   const payload = {
     filters: { ...state.filters },
     mobileStatus: state.mobileStatus,
+    mobileStatusExplicit: state.mobileStatusExplicit === true,
     doneExpanded: state.doneExpanded,
     scrollY: window.scrollY,
     columnScroll,
@@ -1659,8 +1662,10 @@ function applyBoardStateFromStorage() {
     showCanceled: Boolean(filters.showCanceled),
   };
   const storedStatus = payload.mobileStatus;
-  mobileStatusPinned = typeof storedStatus === "string" && storedStatus !== "";
-  if (mobileStatusPinned) state.mobileStatus = storedStatus;
+  const explicit = payload.mobileStatusExplicit === true;
+  state.mobileStatusExplicit = explicit;
+  state.mobileStatus = pickDefaultMobileStatus(currentStatusCounts(), storedStatus, explicit);
+  mobileStatusPinned = explicit;
   state.doneExpanded = Boolean(payload.doneExpanded);
 
   const search = document.getElementById("search");
