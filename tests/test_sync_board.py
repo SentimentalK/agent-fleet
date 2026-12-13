@@ -496,6 +496,18 @@ class DetailNormalizationTests(unittest.TestCase):
             self.assertEqual(refs[2]["note"], "exceeds max media bytes")
             self.assertEqual(local, {})
 
+            with mock.patch.object(Path, "read_bytes", side_effect=OSError("permission denied")):
+                denied, denied_local = sync_board.prepare_local_image(
+                    str(good),
+                    max_width=1600,
+                    quality=82,
+                    compress_enabled=False,
+                    max_bytes=1024 * 1024,
+                )
+            self.assertFalse(denied["available"])
+            self.assertEqual(denied["note"], "unreadable file")
+            self.assertIsNone(denied_local)
+
     def test_image_count_hints(self):
         payload = sync_board.build_payload([raw_item(number=10)], [], host_id="workstation-a")
         detail = {

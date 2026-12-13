@@ -1084,6 +1084,7 @@ def normalize_events(
     media_cache: Optional[Dict[str, Any]],
     artifact_dir: Optional[Path],
     local_media: Dict[str, Dict[str, Any]],
+    media_enabled: bool = True,
 ) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     if not isinstance(raw_events, list):
@@ -1105,7 +1106,7 @@ def normalize_events(
             event["text"] = _clip(text_of(data.get("text")))
             images = data.get("images")
             refs: List[Dict[str, Any]] = []
-            if isinstance(images, list):
+            if media_enabled and isinstance(images, list):
                 for position, image in enumerate(images[:100]):
                     if not isinstance(image, Mapping):
                         continue
@@ -1174,6 +1175,7 @@ def normalize_item_detail(
     max_bytes: int = DEFAULT_MEDIA_MAX_BYTES,
     media_cache: Optional[Dict[str, Any]] = None,
     artifact_dir: Optional[Path] = None,
+    media_enabled: bool = True,
 ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
     item = show_result.get("item") if isinstance(show_result.get("item"), Mapping) else raw_item
     owner = item.get("owner") if isinstance(item.get("owner"), Mapping) else {}
@@ -1193,6 +1195,7 @@ def normalize_item_detail(
         media_cache=media_cache,
         artifact_dir=artifact_dir,
         local_media=local_media,
+        media_enabled=media_enabled,
     )
     media: List[Dict[str, Any]] = []
     seen_media = set()
@@ -1785,6 +1788,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_bytes=max_media_bytes,
                     media_cache=cache.get("media_cache"),
                     artifact_dir=_media_artifact_dir(cache_path),
+                    media_enabled=not args.no_media,
                 )
                 uid, _number, version = item_identity(raw)
                 cache["items"][str(number)] = {
