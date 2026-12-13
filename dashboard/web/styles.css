@@ -791,10 +791,6 @@ p {
   letter-spacing: 0.04em;
 }
 
-.delivery-body {
-  font-size: 0.9375rem;
-}
-
 .md {
   overflow-wrap: anywhere;
 }
@@ -891,6 +887,7 @@ p {
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: top;
+  min-width: 5rem;
 }
 
 .md-table th + th,
@@ -927,6 +924,7 @@ p {
 }
 
 .delivery-body {
+  font-size: 0.9375rem;
   line-height: 1.62;
 }
 
@@ -998,7 +996,7 @@ p {
     padding: 0.65rem 0.75rem;
   }
 
-  .md-table {
+  .delivery-body .md-table {
     font-size: 0.8125rem;
   }
 

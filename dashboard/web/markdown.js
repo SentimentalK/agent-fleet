@@ -177,15 +177,18 @@
 
   function splitTableRow(line) {
     const s = String(line || "");
+    let start = 0;
+    while (start < 3 && s[start] === " ") start += 1;
+    let end = s.length;
+    while (end > start && (s[end - 1] === " " || s[end - 1] === "\t")) end -= 1;
+
     let pipes = 0;
-    for (let i = 0; i < s.length; i += 1) {
+    for (let i = start; i < end; i += 1) {
       if (s[i] === "|" && !isEscaped(s, i)) pipes += 1;
     }
     if (!pipes) return null;
 
-    let start = 0;
-    let end = s.length;
-    if (s[0] === "|") start = 1;
+    if (s[start] === "|") start += 1;
     if (end > start && s[end - 1] === "|" && !isEscaped(s, end - 1)) end -= 1;
 
     const cells = [];
@@ -240,8 +243,7 @@
     if (!header) return false;
     const alignments = delimiterAlignments(lines[index + 1]);
     if (!alignments) return false;
-    if (header.cells.length !== alignments.length) return false;
-    return header.cells.every((cell) => cell !== "");
+    return header.cells.length === alignments.length;
   }
 
   function tableBodyRows(lines, index) {
@@ -249,10 +251,10 @@
     let i = index + 2;
     while (i < lines.length) {
       const line = lines[i];
-      if (/^\s*$/.test(line)) break;
       if (FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line) || LIST.test(line)) break;
-      if (!splitTableRow(line)) break;
-      rows.push(line);
+      const row = splitTableRow(line);
+      if (!row) break;
+      rows.push({ line, cells: row.cells });
       i += 1;
     }
     return rows;
@@ -279,8 +281,8 @@
     table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
-    for (const line of bodyLines) {
-      const cells = splitTableRow(line).cells;
+    for (const bodyRow of bodyLines) {
+      const cells = bodyRow.cells;
       const row = document.createElement("tr");
       for (let index = 0; index < alignments.length; index += 1) {
         const td = document.createElement("td");

@@ -230,6 +230,7 @@ test("malformed pipe lines stay plain paragraphs", () => {
     "| a | b |",
     "| a | b |\n| nope | nope |\n| 1 | 2 |",
     "| a | b |\n| --- |",
+    "| a | b |\n| --- | --- |",
     "| | |\n| --- | --- |",
   ];
   for (const source of sources) {
@@ -287,7 +288,41 @@ test("table XSS payloads render as inert text", () => {
   assert.equal(rows[3].children[1].textContent, "Image: x (javascript:alert(1))");
 });
 
-test("wide tables render in linear time without throwing", () => {
+test("rows with trailing whitespace still form a table", () => {
+  const spaced = markdown.render("| a | b |  \n| --- | --- | \n| 1 | 2 |  ");
+  const tables = elements(spaced, "table");
+  assert.equal(tables.length, 1);
+  assert.equal(elements(spaced, "th").length, 2);
+  assert.equal(elements(spaced, "td").length, 2);
+  assert.deepEqual(elements(spaced, "th").map((th) => th.textContent), ["a", "b"]);
+  assert.deepEqual(elements(spaced, "td").map((td) => td.textContent), ["1", "2"]);
+  assert.ok(!spaced.textContent.includes("---"));
+
+  const headerOnly = markdown.render("| a | b |  \n| --- | --- |\n| 1 | 2 |");
+  assert.equal(elements(headerOnly, "table").length, 1);
+
+  const delimiterOnly = markdown.render("| a | b |\n| --- | --- | \n| 1 | 2 |");
+  assert.equal(elements(delimiterOnly, "table").length, 1);
+});
+
+test("empty header cells are allowed when a body row exists", () => {
+  const frag = markdown.render("| | b |\n| --- | --- |\n| 1 | 2 |");
+  assert.equal(elements(frag, "table").length, 1);
+  const headers = elements(frag, "th");
+  assert.equal(headers.length, 2);
+  assert.equal(headers[0].textContent, "");
+  assert.equal(headers[1].textContent, "b");
+});
+
+test("tables may be indented up to three spaces", () => {
+  const frag = markdown.render("  | a | b |\n  | --- | --- |\n  | 1 | 2 |");
+  const tables = elements(frag, "table");
+  assert.equal(tables.length, 1);
+  assert.equal(elements(frag, "th").length, 2);
+  assert.equal(tables[0].children[1].children.length, 1);
+});
+
+test("2000-column table renders every cell without throwing", () => {
   const header = "| " + "a | ".repeat(1999) + "a |";
   const delimiter = "| " + "--- | ".repeat(1999) + "--- |";
   const body = "| " + "b | ".repeat(1999) + "b |";
