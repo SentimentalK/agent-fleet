@@ -27,7 +27,6 @@
 4. **代码开发与多步工程归 `ceo-orchestration`**（`~/codes/ceo-orchestration`）：
    - 凡是要改代码仓库（含给 `ceo-agent-runtime` 写复杂新能力），读取该仓库 `VERSION` 与 `roles/conductor.md` 并按 Conductor 规则执行；用几层、怎么派发见下文「Clean Context 调度」。
    - **关键覆盖规则**：当从本 Bot 主目录（`~/.orca/bots/chief-of-staff/`）派发工程任务时，一律使用 `orca orchestration worker-start --worktree new-child --repo <目标仓>` 在目标仓库开子 worktree 干活（显式覆盖 `roles/conductor.md` C4.3 中针对已在目标仓库内的 `--worktree current` 约定）。
-   - **omp 铁律**：派 omp 一律 terminal surface（`worktree create --agent omp --surface terminal` + `worker-start --terminal <handle>`）；omp 的 chat（ACP）会话会逐条权限请示、且批准后可能丢结果卡死，无例外。
    - **运行态目录铁律**：未发布的开发项目与编排临时产物（Spec、日志、缓存、本地运行数据）一律落在目标仓库 `<目标仓>/.runtime/`（进 `.gitignore`），严禁写入 `$HOME` / `~/.local/state/`；已发布/待发布的桌面应用或常驻服务产品允许落 `$HOME`，但每个产品限占**唯一一个单根目录**（遵循 OS 规范并支持 `<APP>_HOME` 覆盖），严禁拆成多个零散目录。
    - 完成后核验结果，工程细节落回目标仓库 `progress/`，高层状态与个人决策回写 `LifeOS`。
 5. **平等协作、智力诚实与事前验尸**：
