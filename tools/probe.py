@@ -193,7 +193,7 @@ def evaluate_weekly_reserve(
         or (
             isinstance(minutes, (int, float))
             and not isinstance(minutes, bool)
-            and minutes >= 10080
+            and int(minutes) == 10080
         )
     )
     cfg = _quota_reserve_config(models_cfg)
@@ -391,6 +391,10 @@ def parse_account_entry(
                         group_reserve_held = True
                         if group_held_detail is None or pct > group_held_detail.get("used_percent", -1):
                             group_held_detail = detail
+            if group_normal_blocked:
+                # Normal threshold exhaustion dominates; do not report this group as reserve-held.
+                group_reserve_held = False
+                group_held_detail = None
             if group_usage:
                 any_bucket_data = True
                 max_pct: Optional[float] = max(group_usage.values())

@@ -60,6 +60,8 @@ CANONICAL_TASK_STATUSES = ("completed", "failed", "dispatched", "ready", "blocke
 CANONICAL_DISPATCH_STATES = ("succeeded", "failed", "stopped", "abandoned", "ready")
 
 _HOST_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+GENERIC_PLACEHOLDER_HOSTS = {"local-workstation", "my-workstation", "localhost"}
+MAX_VM_QUERY_TIMEOUT = 3.0
 
 
 def _is_number(value: Any) -> bool:
@@ -78,11 +80,21 @@ def format_labels(pairs: Sequence[Tuple[str, Any]]) -> str:
 
 
 def format_number(value: Any) -> str:
+    """Format a sample for Prometheus text line protocol.
+
+    Non-finite floats use the protocol's canonical spellings (NaN, +Inf, -Inf)
+    so lowercase Python nan/inf strings never leak into the wire format.
+    """
     if isinstance(value, bool):
         return "1" if value else "0"
     if isinstance(value, int):
         return str(value)
-    return format(float(value), ".10g")
+    num = float(value)
+    if math.isnan(num):
+        return "NaN"
+    if math.isinf(num):
+        return "+Inf" if num > 0 else "-Inf"
+    return format(num, ".10g")
 
 
 def format_metric_line(
@@ -105,6 +117,13 @@ def sanitize_host(value: Any) -> str:
     return text or "unknown"
 
 
+def _config_host_candidate(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or text.lower() in GENERIC_PLACEHOLDER_HOSTS:
+        return ""
+    return text
+
+
 def resolve_host(
     args_host: Optional[str],
     env: Mapping[str, str],
@@ -114,9 +133,9 @@ def resolve_host(
     if not raw:
         board = compute_cfg.get("board") if isinstance(compute_cfg, Mapping) else None
         local_env = (compute_cfg.get("environments") or {}).get("local") if isinstance(compute_cfg, Mapping) else None
-        raw = (board or {}).get("host_id") if isinstance(board, Mapping) else None
+        raw = _config_host_candidate(board.get("host_id")) if isinstance(board, Mapping) else ""
         if not raw and isinstance(local_env, Mapping):
-            raw = local_env.get("host")
+            raw = _config_host_candidate(local_env.get("host"))
     if not raw:
         raw = socket.gethostname().split(".")[0]
     return sanitize_host(raw)
@@ -201,9 +220,10 @@ def vm_query_value(
     endpoint = base if base.endswith("/api/v1/query") else base + "/api/v1/query"
     url = endpoint + "?" + urllib.parse.urlencode({"query": query})
     call = opener or urllib.request.urlopen
+    query_timeout = min(float(timeout), MAX_VM_QUERY_TIMEOUT)
     try:
         request = urllib.request.Request(url, method="GET")
-        resp = call(request, timeout=timeout)
+        resp = call(request, timeout=query_timeout)
         try:
             raw = resp.read()
         finally:

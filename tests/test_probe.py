@@ -712,6 +712,72 @@ class WeeklyReserveTests(unittest.TestCase):
         self.assertTrue(gemini_exhausted["exhausted"])
         self.assertFalse(gemini_exhausted["reserve_held"])
 
+    def test_monthly_window_never_uses_weekly_reserve_buffer(self) -> None:
+        resets = self.NOW_MS + 20 * 24 * self.HOUR_MS
+        rate_limits = {
+            "claude": {
+                "provider": "claude",
+                "status": "ok",
+                "session": {
+                    "usedPercent": 10,
+                    "windowMinutes": 300,
+                    "resetsAt": self.NOW_MS + self.HOUR_MS,
+                },
+                "weekly": {
+                    "usedPercent": 20,
+                    "windowMinutes": 10080,
+                    "resetsAt": self.NOW_MS + 96 * self.HOUR_MS,
+                },
+                "monthly": {
+                    "usedPercent": 85.0,
+                    "windowMinutes": 43200,
+                    "resetsAt": resets,
+                },
+            }
+        }
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"claude"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        plan = states["Claude"]
+        self.assertEqual(plan["account_status"], "ok")
+        self.assertFalse(plan["reserve_held"])
+        decision = probe.evaluate_weekly_reserve(
+            self.models_cfg,
+            "pro",
+            "monthly",
+            {"usedPercent": 85.0, "windowMinutes": 43200, "resetsAt": resets},
+            95,
+            now_ms=self.NOW_MS,
+        )
+        self.assertFalse(decision["active"])
+        self.assertEqual(decision["effective_threshold"], 95)
+
+    def test_normal_exhaustion_dominates_reserve_held_bucket_in_same_group(self) -> None:
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=82, tp_weekly_pct=82)
+        for bucket in rate_limits["antigravity"]["buckets"]:
+            if bucket["id"] == "gemini-5h":
+                bucket["usedPercent"] = 98
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini = states["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertTrue(gemini["exhausted"])
+        self.assertFalse(gemini["reserve_held"])
+        self.assertNotIn("reserve_buffer", gemini)
+        self.assertEqual(states["Antigravity"]["account_status"], "exhausted")
+        self.assertFalse(states["Antigravity"]["reserve_held"])
+        reasons = "; ".join(states["Antigravity"]["reasons"])
+        self.assertIn("all buckets exhausted", reasons)
+        self.assertNotIn("held by weekly reserve buffer", reasons)
+
     def test_brain_profile_returns_zero_candidates_when_all_pro_weekly_buckets_held(self) -> None:
         rate_limits = self._ag_rate_limits(gemini_weekly_pct=85, tp_weekly_pct=85)
         states = probe.evaluate_plans(

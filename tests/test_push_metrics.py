@@ -105,6 +105,20 @@ class PrometheusFormatTests(unittest.TestCase):
             'fleet_test_metric{host="a\\"b\\\\c\\nd"} 1 1700000000000',
         )
 
+    def test_format_number_non_finite_uses_prometheus_spellings(self) -> None:
+        self.assertEqual(push_metrics.format_number(float("nan")), "NaN")
+        self.assertEqual(push_metrics.format_number(float("inf")), "+Inf")
+        self.assertEqual(push_metrics.format_number(float("-inf")), "-Inf")
+        self.assertEqual(push_metrics.format_number(82.0), "82")
+        self.assertEqual(
+            push_metrics.format_metric_line("fleet_test", [("host", "h")], float("nan"), 123),
+            'fleet_test{host="h"} NaN 123',
+        )
+        self.assertEqual(
+            push_metrics.format_metric_line("fleet_test", [("host", "h")], float("inf"), 123),
+            'fleet_test{host="h"} +Inf 123',
+        )
+
     def test_lines_are_valid_and_include_all_required_metrics(self) -> None:
         snapshot = _base_snapshot()
         text = push_metrics.prometheus_lines(snapshot)
@@ -239,6 +253,145 @@ class PlanMetricsTests(unittest.TestCase):
         self.assertEqual(push_metrics.normalize_window("session", None), "session")
         self.assertEqual(push_metrics.normalize_window(None, 60), "60m")
         self.assertEqual(push_metrics.normalize_window(None, None), "unknown")
+
+
+class HostResolutionTests(unittest.TestCase):
+    def _cfg(self, local_host: str, board_host: str = "") -> dict:
+        return {
+            "environments": {"local": {"host": local_host}},
+            "board": {"host_id": board_host},
+        }
+
+    def test_placeholder_config_hosts_fall_back_to_real_hostname(self) -> None:
+        for placeholder in ("local-workstation", "my-workstation", "localhost"):
+            with mock.patch.object(
+                push_metrics.socket, "gethostname", return_value="real-box.example.com"
+            ):
+                self.assertEqual(
+                    push_metrics.resolve_host(None, {}, self._cfg(placeholder)),
+                    "real-box",
+                    placeholder,
+                )
+
+    def test_explicit_and_non_placeholder_host_precedence(self) -> None:
+        self.assertEqual(
+            push_metrics.resolve_host(
+                "explicit-host",
+                {"FLEET_HOST_ID": "env-host"},
+                self._cfg("local-workstation", "board-host"),
+            ),
+            "explicit-host",
+        )
+        self.assertEqual(
+            push_metrics.resolve_host(
+                None,
+                {"FLEET_HOST_ID": "env-host"},
+                self._cfg("local-workstation", "board-host"),
+            ),
+            "env-host",
+        )
+        self.assertEqual(
+            push_metrics.resolve_host(None, {}, self._cfg("local-workstation", "board-host")),
+            "board-host",
+        )
+        self.assertEqual(
+            push_metrics.resolve_host(None, {}, self._cfg("custom-box")),
+            "custom-box",
+        )
+        self.assertEqual(
+            push_metrics.resolve_host("local-workstation", {}, self._cfg("local-workstation")),
+            "local-workstation",
+        )
+
+    def test_dry_run_resolves_placeholder_config_to_hostname(self) -> None:
+        compute_cfg = {
+            "environments": {"local": {"host": "local-workstation"}},
+            "board": {"host_id": ""},
+            "telemetry": {"vm_url": ""},
+        }
+        args = type(
+            "Args",
+            (),
+            {
+                "host": None,
+                "vm_url": None,
+                "timeout": 10.0,
+                "dry_run": True,
+                "orca_cmd": None,
+                "orca_db": None,
+            },
+        )()
+        with tempfile.TemporaryDirectory() as tmp, (
+            mock.patch.dict(os.environ, {"FLEET_STATE_DIR": tmp}, clear=False)
+        ), (
+            mock.patch.object(push_metrics.socket, "gethostname", return_value="real-box.example.com")
+        ), (
+            mock.patch.object(push_metrics.cooldown_mod, "load_cooldowns", return_value={})
+        ), (
+            mock.patch.object(push_metrics.probe_mod, "resolve_orca", return_value="orca-fake")
+        ), (
+            mock.patch.object(
+                push_metrics.probe_mod, "run_orca_json", return_value=(None, "offline fixture")
+            )
+        ):
+            args.orca_db = str(Path(tmp) / "missing.db")
+            snapshot = push_metrics.collect_snapshot(
+                args,
+                {"quota_threshold_percent": 95, "quota_reserve": {}, "plans": {}},
+                compute_cfg,
+                env={},
+            )
+        self.assertEqual(snapshot["host"], "real-box")
+
+
+class _FakeResponse:
+    def __init__(self, body: str) -> None:
+        self._body = body
+        self.closed = False
+
+    def read(self) -> bytes:
+        return self._body.encode("utf-8")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class HostTelemetryTests(unittest.TestCase):
+    def test_vm_query_timeout_capped_at_three_seconds(self) -> None:
+        calls = []
+
+        def opener(_request, timeout=None):
+            calls.append(timeout)
+            return _FakeResponse(
+                json.dumps({"status": "success", "data": {"result": [{"metric": {}, "value": [0, "1"]}]}})
+            )
+
+        value = push_metrics.vm_query_value(
+            "http://192.0.2.10:8428", "up", timeout=10.0, opener=opener
+        )
+        self.assertEqual(value, 1.0)
+        self.assertEqual(calls, [3.0])
+
+        calls.clear()
+        push_metrics.vm_query_value(
+            "http://192.0.2.10:8428", "up", timeout=1.5, opener=opener
+        )
+        self.assertEqual(calls, [1.5])
+
+    def test_all_host_telemetry_queries_capped(self) -> None:
+        calls = []
+
+        def opener(_request, timeout=None):
+            calls.append(timeout)
+            return _FakeResponse(
+                json.dumps({"status": "success", "data": {"result": [{"metric": {}, "value": [0, "1"]}]}})
+            )
+
+        push_metrics.fetch_host_telemetry(
+            "http://192.0.2.10:8428", "node-a", timeout=30.0, opener=opener
+        )
+        self.assertTrue(calls)
+        self.assertTrue(all(timeout <= 3.0 for timeout in calls), calls)
 
 
 class DynamicCapacityTests(unittest.TestCase):
