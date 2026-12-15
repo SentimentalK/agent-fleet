@@ -5,6 +5,14 @@
 
 default_effort: high
 quota_threshold_percent: 95
+quota_reserve:
+  # Reserve weekly headroom on frontier pro/brain buckets when reset is >24h away
+  # so background dev dispatches never starve Home Chat / Chief Of Staff.
+  # Within <=24h of reset, allow full utilization up to quota_threshold_percent.
+  brain_weekly_buffer_percent: 20
+  release_within_hours: 24
+  apply_to_tiers:
+    - pro
 default_profile_by_repo:
   public: lite
   private: pro
@@ -51,6 +59,7 @@ constraints:
   - "public_only plans (e.g. OpenCode Go / DeepSeek) are never eligible for private repositories."
   - "Cognitive tier (--cognitive-tier brain|hands or --task-nature) is orthogonal to visibility: when --profile is omitted, profile_matrix picks public x hands -> lite, private x hands -> pro, any x brain -> brain."
   - "Profile 'brain' is pro-tier only and never falls back to lite; zero frontier candidates fails closed (exit 1)."
+  - "When weekly reset is >24h away, pro-tier weekly buckets reserve 20% headroom (80% cap) for Chief Of Staff / Home Chat, releasing within <=24h of reset; hitting the reserve buffer queues work rather than degrading brain to hands."
 
 plans:
   Antigravity:
