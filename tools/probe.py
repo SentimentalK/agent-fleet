@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -50,8 +50,11 @@ DEFAULT_COMPUTE_POLICY = REPO_ROOT / "policy" / "compute.yaml"
 DEFAULT_REPOS_POLICY = REPO_ROOT / "policy" / "repos.local.yaml"
 DEFAULT_THRESHOLD = 95
 DEFAULT_SUBPROCESS_TIMEOUT = 5
+MODEL_CATALOG_TIMEOUT = 1.5
 REPO_VISIBILITY_CACHE_TTL = 3600
 GITHUB_HOSTS = {"github.com", "www.github.com"}
+
+_MODEL_CATALOG_CACHE: Dict[str, Dict[str, str]] = {}
 
 ACCOUNT_KEY_MAP = {
     "antigravity": "antigravity",
@@ -149,6 +152,115 @@ def extract_installed_agents(inst_data: Optional[Dict[str, Any]]) -> Optional[Se
     return {a["id"] for a in agents if isinstance(a, dict) and isinstance(a.get("id"), str) and a.get("id")}
 
 
+def extract_model_catalog(models_data: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Extract {model_id: display_label} from `orca agent models --json` output."""
+    if not isinstance(models_data, dict):
+        return {}
+    res = models_data.get("result")
+    if not isinstance(res, dict):
+        return {}
+    models = res.get("models")
+    if not isinstance(models, list):
+        return {}
+    catalog: Dict[str, str] = {}
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        mid = entry.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        label = entry.get("label")
+        catalog[mid] = label.strip() if isinstance(label, str) and label.strip() else ""
+    return catalog
+
+
+def clear_model_catalog_cache() -> None:
+    _MODEL_CATALOG_CACHE.clear()
+
+
+def model_catalog_for_agent(
+    agent: str,
+    *,
+    orca_cmd: Optional[str] = None,
+    timeout: float = MODEL_CATALOG_TIMEOUT,
+) -> Dict[str, str]:
+    """Return the live model catalog for one agent, cached once per invocation."""
+    cached = _MODEL_CATALOG_CACHE.get(agent)
+    if cached is not None:
+        return cached
+    cmd = orca_cmd if orca_cmd is not None else resolve_orca()
+    catalog: Dict[str, str] = {}
+    if cmd:
+        try:
+            data, err = run_orca_json(cmd, "agent", "models", "--agent", agent, timeout=timeout)
+            if err is None:
+                catalog = extract_model_catalog(data)
+        except Exception:
+            catalog = {}
+    _MODEL_CATALOG_CACHE[agent] = catalog
+    return catalog
+
+
+_DISPLAY_REVISION_RE = re.compile(r"(?:^|[\s_/-])(\d{8}|\d{4})(?=$|[\s_/-])")
+
+
+def _display_revision_token(label: Optional[str]) -> Optional[str]:
+    if not label:
+        return None
+    matches = _DISPLAY_REVISION_RE.findall(label)
+    return matches[-1] if matches else None
+
+
+def _revision_sort_key(token: str) -> Tuple[int, int]:
+    if len(token) > 4:
+        return (int(token[-4:]), int(token))
+    return (int(token), int(token))
+
+
+def _revision_is_newer(candidate: str, base: Optional[str]) -> bool:
+    if not candidate.isdigit():
+        return False
+    if base is None or not base.isdigit():
+        return True
+    if len(candidate) > 4 and len(base) > 4:
+        return int(candidate) > int(base)
+    cand_date = int(candidate[-4:])
+    base_date = int(base[-4:])
+    if cand_date != base_date:
+        return cand_date > base_date
+    return False
+
+
+def resolve_latest_model(
+    model_id: str,
+    catalog: Optional[Dict[str, str]],
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Resolve a configured model ID against its live catalog.
+
+    Returns (effective_model_id, live_display_name, resolved_from). A dated
+    revision sibling (`<id>-<digits>` or `<id>:<digits>`) is selected only when
+    it is strictly newer than any date in the base alias's display name.
+    """
+    if not catalog:
+        return model_id, None, None
+    base_display = catalog.get(model_id) or None
+    sibling_re = re.compile(rf"^{re.escape(model_id)}[-:](\d+)$")
+    dated: List[Tuple[str, str]] = []
+    for cid in catalog:
+        if not isinstance(cid, str):
+            continue
+        match = sibling_re.match(cid)
+        if match:
+            dated.append((match.group(1), cid))
+    if not dated:
+        return model_id, base_display, None
+    newest_token, newest_id = max(dated, key=lambda item: _revision_sort_key(item[0]))
+    base_token = _display_revision_token(base_display)
+    if _revision_is_newer(newest_token, base_token):
+        return newest_id, catalog.get(newest_id) or None, model_id
+    return model_id, base_display, None
+
+
 def extract_accounts_map(acct_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not isinstance(acct_data, dict):
         return {}
@@ -167,19 +279,115 @@ def _parse_percent(value: Any) -> Optional[float]:
     return float(value)
 
 
+def _quota_reserve_config(models_cfg: Any) -> Dict[str, Any]:
+    if not isinstance(models_cfg, dict):
+        return {}
+    cfg = models_cfg.get("quota_reserve")
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def evaluate_weekly_reserve(
+    models_cfg: Any,
+    plan_tier: Any,
+    bucket_id: Any,
+    bucket_info: Any,
+    base_threshold: Any,
+    *,
+    now_ms: Optional[int] = None,
+    ignore_reserve: bool = False,
+) -> Dict[str, Any]:
+    """Return the weekly reserve buffer decision for one quota window/bucket."""
+    info = bucket_info if isinstance(bucket_info, dict) else {}
+    minutes = info.get("windowMinutes")
+    is_weekly = (
+        "weekly" in str(bucket_id or "").lower()
+        or "weekly" in str(info.get("windowName") or "").lower()
+        or (
+            isinstance(minutes, (int, float))
+            and not isinstance(minutes, bool)
+            and int(minutes) == 10080
+        )
+    )
+    cfg = _quota_reserve_config(models_cfg)
+    raw_buffer = cfg.get("brain_weekly_buffer_percent", 20)
+    if isinstance(raw_buffer, bool) or not isinstance(raw_buffer, (int, float)) or not math.isfinite(raw_buffer):
+        raw_buffer = 20
+    buffer_pct = float(raw_buffer)
+    raw_release = cfg.get("release_within_hours", 24)
+    if isinstance(raw_release, bool) or not isinstance(raw_release, (int, float)) or not math.isfinite(raw_release):
+        raw_release = 24
+    release_within_hours = float(raw_release)
+    tiers = cfg.get("apply_to_tiers")
+    if not isinstance(tiers, (list, tuple)):
+        tiers = ["pro"]
+
+    if ignore_reserve or buffer_pct <= 0 or plan_tier not in tiers or not is_weekly:
+        return {
+            "active": False,
+            "effective_threshold": base_threshold,
+            "buffer_percent": 0,
+            "hours_to_reset": None,
+        }
+
+    resets_at = info.get("resetsAt")
+    if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) and resets_at > 0:
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        hours_to_reset = max(0.0, (resets_at - now) / 3_600_000.0)
+        if hours_to_reset > release_within_hours:
+            eff = min(base_threshold, max(0, 100 - int(buffer_pct)))
+            return {
+                "active": True,
+                "effective_threshold": eff,
+                "buffer_percent": int(buffer_pct),
+                "hours_to_reset": round(hours_to_reset, 2),
+            }
+        return {
+            "active": False,
+            "effective_threshold": base_threshold,
+            "buffer_percent": int(buffer_pct),
+            "hours_to_reset": round(hours_to_reset, 2),
+        }
+
+    return {
+        "active": False,
+        "effective_threshold": base_threshold,
+        "buffer_percent": int(buffer_pct),
+        "hours_to_reset": None,
+    }
+
+
 def parse_account_entry(
     plan: Dict[str, Any],
     accounts_map: Dict[str, Any],
     threshold: int,
+    *,
+    models_cfg: Optional[Dict[str, Any]] = None,
+    reserve_cfg: Optional[Dict[str, Any]] = None,
+    now_ms: Optional[int] = None,
+    ignore_reserve: bool = False,
 ) -> Dict[str, Any]:
     """Parse an Orca rateLimits entry including top-level windows and multi-bucket quotas."""
     acct_key = plan.get("account_key") or ACCOUNT_KEY_MAP.get(plan.get("agent", ""))
+    if reserve_cfg is not None:
+        reserve_models_cfg: Dict[str, Any] = {"quota_reserve": reserve_cfg}
+    elif isinstance(models_cfg, dict):
+        reserve_models_cfg = models_cfg
+    else:
+        reserve_models_cfg = {}
+    plan_tier = plan.get("tier", "standard")
+    raw_release = _quota_reserve_config(reserve_models_cfg).get("release_within_hours", 24)
+    if isinstance(raw_release, (int, float)) and not isinstance(raw_release, bool) and math.isfinite(raw_release):
+        release_within_hours = raw_release
+    else:
+        release_within_hours = 24
+
     if not acct_key or not accounts_map:
         return {
             "account_key": acct_key,
             "status": "unknown",
             "reason": None,
             "usage": {},
+            "usage_windows": {},
             "buckets": {},
             "bucket_groups": {},
         }
@@ -191,18 +399,25 @@ def parse_account_entry(
             "status": "unknown",
             "reason": None,
             "usage": {},
+            "usage_windows": {},
             "buckets": {},
             "bucket_groups": {},
         }
 
     raw_status = entry.get("status")
     usage: Dict[str, float] = {}
+    usage_windows: Dict[str, Dict[str, Any]] = {}
     for window in ("session", "weekly", "monthly"):
         val = entry.get(window)
         if isinstance(val, dict):
             pct = _parse_percent(val.get("usedPercent"))
             if pct is not None:
                 usage[window] = pct
+                usage_windows[window] = {
+                    "usedPercent": pct,
+                    "windowMinutes": val.get("windowMinutes"),
+                    "resetsAt": val.get("resetsAt"),
+                }
 
     buckets: Dict[str, Dict[str, Any]] = {}
     raw_buckets = entry.get("buckets")
@@ -225,6 +440,47 @@ def parse_account_entry(
 
     top_max = max(usage.values()) if usage else None
 
+    def _reserve_block(
+        bucket_id: str,
+        binfo: Dict[str, Any],
+        pct: float,
+    ) -> Tuple[bool, bool, Optional[Dict[str, Any]]]:
+        res = evaluate_weekly_reserve(
+            reserve_models_cfg,
+            plan_tier,
+            bucket_id,
+            binfo,
+            threshold,
+            now_ms=now_ms,
+            ignore_reserve=ignore_reserve,
+        )
+        eff = res["effective_threshold"]
+        if pct >= eff:
+            if res["active"] and pct < threshold:
+                detail = dict(res)
+                detail["bucket_id"] = bucket_id
+                detail["used_percent"] = pct
+                detail["release_within_hours"] = release_within_hours
+                return False, True, detail
+            return True, False, None
+        return False, False, None
+
+    top_normal_blocked = False
+    top_reserve_held = False
+    top_reserve_detail: Optional[Dict[str, Any]] = None
+    for window in ("session", "weekly", "monthly"):
+        pct = usage.get(window)
+        winfo = usage_windows.get(window)
+        if pct is None or not winfo:
+            continue
+        blocked_normal, held, detail = _reserve_block(window, winfo, pct)
+        if blocked_normal:
+            top_normal_blocked = True
+        if held and detail is not None:
+            if not top_reserve_held or pct > (top_reserve_detail or {}).get("used_percent", -1):
+                top_reserve_held = True
+                top_reserve_detail = detail
+
     # Evaluate configured bucket groups (e.g. Antigravity gemini vs 3p)
     bucket_groups: Dict[str, Dict[str, Any]] = {}
     plan_buckets_cfg = plan.get("buckets")
@@ -232,27 +488,53 @@ def parse_account_entry(
     if isinstance(plan_buckets_cfg, dict) and plan_buckets_cfg:
         for group_name, bucket_ids in plan_buckets_cfg.items():
             group_usage: Dict[str, float] = {}
+            group_normal_blocked = False
+            group_reserve_held = False
+            group_held_detail: Optional[Dict[str, Any]] = None
             for bid in bucket_ids or []:
                 binfo = buckets.get(bid)
                 if binfo and binfo.get("usedPercent") is not None:
-                    group_usage[bid] = binfo["usedPercent"]
+                    pct = binfo["usedPercent"]
+                    group_usage[bid] = pct
+                    blocked_normal, held, detail = _reserve_block(str(bid), binfo, pct)
+                    if blocked_normal:
+                        group_normal_blocked = True
+                    if held and detail is not None:
+                        group_reserve_held = True
+                        if group_held_detail is None or pct > group_held_detail.get("used_percent", -1):
+                            group_held_detail = detail
+            if group_normal_blocked:
+                # Normal threshold exhaustion dominates; do not report this group as reserve-held.
+                group_reserve_held = False
+                group_held_detail = None
             if group_usage:
                 any_bucket_data = True
                 max_pct: Optional[float] = max(group_usage.values())
-                exhausted = max_pct >= threshold
+                exhausted = bool(group_normal_blocked or group_reserve_held or max_pct >= threshold)
             elif top_max is not None:
                 # Fall back to top-level session/weekly/monthly usage when buckets are omitted/malformed
                 group_usage = dict(usage)
                 max_pct = top_max
-                exhausted = top_max >= threshold
+                if top_max >= threshold or top_normal_blocked:
+                    exhausted = True
+                elif top_reserve_held:
+                    exhausted = True
+                    group_reserve_held = True
+                    group_held_detail = dict(top_reserve_detail) if top_reserve_detail else None
+                else:
+                    exhausted = False
             else:
                 max_pct = None
                 exhausted = True
-            bucket_groups[group_name] = {
+            group_state: Dict[str, Any] = {
                 "usage": group_usage,
                 "max_used_percent": max_pct,
                 "exhausted": exhausted,
+                "reserve_held": group_reserve_held,
             }
+            if group_reserve_held and group_held_detail is not None:
+                group_state["reserve_buffer"] = group_held_detail
+            bucket_groups[group_name] = group_state
 
     if raw_status != "ok":
         return {
@@ -260,6 +542,7 @@ def parse_account_entry(
             "status": "unavailable",
             "reason": entry.get("error") or str(raw_status),
             "usage": usage,
+            "usage_windows": usage_windows,
             "buckets": buckets,
             "bucket_groups": bucket_groups,
         }
@@ -271,6 +554,7 @@ def parse_account_entry(
                 "status": "unavailable",
                 "reason": "missing or malformed quota bucket and top-level usage data",
                 "usage": usage,
+                "usage_windows": usage_windows,
                 "buckets": buckets,
                 "bucket_groups": bucket_groups,
             }
@@ -281,13 +565,32 @@ def parse_account_entry(
                 (g["max_used_percent"] for g in bucket_groups.values() if g["max_used_percent"] is not None),
                 default=threshold,
             )
+            all_reserve_held = all(g.get("reserve_held") for g in bucket_groups.values())
+            held_detail = next(
+                (g.get("reserve_buffer") for g in bucket_groups.values() if g.get("reserve_buffer")),
+                None,
+            )
+            if all_reserve_held:
+                reason = "all buckets held by weekly reserve buffer"
+                if held_detail:
+                    reason += (
+                        f" ({held_detail.get('used_percent', max_any):.1f}% >= "
+                        f"{held_detail.get('effective_threshold')}% with "
+                        f"{held_detail.get('hours_to_reset', 0.0):.1f}h > "
+                        f"{release_within_hours}h until reset)"
+                    )
+            else:
+                reason = f"all buckets exhausted (max {max_any}% >= {threshold}%)"
             return {
                 "account_key": acct_key,
                 "status": "exhausted",
-                "reason": f"all buckets exhausted (max {max_any}% >= {threshold}%)",
+                "reason": reason,
                 "usage": usage,
+                "usage_windows": usage_windows,
                 "buckets": buckets,
                 "bucket_groups": bucket_groups,
+                "reserve_held": all_reserve_held,
+                "reserve_buffer": held_detail if all_reserve_held else None,
             }
     else:
         if top_max is not None and top_max >= threshold:
@@ -296,8 +599,29 @@ def parse_account_entry(
                 "status": "exhausted",
                 "reason": f"usage {top_max}% >= {threshold}%",
                 "usage": usage,
+                "usage_windows": usage_windows,
                 "buckets": buckets,
                 "bucket_groups": bucket_groups,
+            }
+        if top_reserve_held and top_reserve_detail is not None:
+            detail = top_reserve_detail
+            window = detail.get("bucket_id", "weekly")
+            return {
+                "account_key": acct_key,
+                "status": "exhausted",
+                "reason": (
+                    f"weekly reserve buffer: window '{window}' held "
+                    f"({detail.get('used_percent', top_max):.1f}% >= "
+                    f"{detail.get('effective_threshold')}% with "
+                    f"{detail.get('hours_to_reset', 0.0):.1f}h > "
+                    f"{release_within_hours}h until reset)"
+                ),
+                "usage": usage,
+                "usage_windows": usage_windows,
+                "buckets": buckets,
+                "bucket_groups": bucket_groups,
+                "reserve_held": True,
+                "reserve_buffer": detail,
             }
 
     return {
@@ -305,8 +629,11 @@ def parse_account_entry(
         "status": "ok",
         "reason": None,
         "usage": usage,
+        "usage_windows": usage_windows,
         "buckets": buckets,
         "bucket_groups": bucket_groups,
+        "reserve_held": False,
+        "reserve_buffer": None,
     }
 
 
@@ -316,12 +643,24 @@ def evaluate_plans(
     accounts_map: Dict[str, Any],
     active_cooldowns: Dict[str, Dict[str, Any]],
     threshold: Optional[int] = None,
+    *,
+    now_ms: Optional[int] = None,
+    ignore_reserve: bool = False,
+    reserve_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     eff_threshold = threshold if threshold is not None else int(models_cfg.get("quota_threshold_percent", DEFAULT_THRESHOLD))
     out: Dict[str, Dict[str, Any]] = {}
     for name, plan in (models_cfg.get("plans") or {}).items():
         agent = plan.get("agent")
-        acct = parse_account_entry(plan, accounts_map, eff_threshold)
+        acct = parse_account_entry(
+            plan,
+            accounts_map,
+            eff_threshold,
+            models_cfg=models_cfg,
+            reserve_cfg=reserve_cfg,
+            now_ms=now_ms,
+            ignore_reserve=ignore_reserve,
+        )
         plan_cd = cooldown_mod.matching_cooldown(name, active_entries=active_cooldowns)
 
         reasons: List[str] = []
@@ -351,8 +690,11 @@ def evaluate_plans(
             "account_status": acct["status"],
             "reasons": reasons,
             "usage": acct["usage"],
+            "usage_windows": acct.get("usage_windows") or {},
             "buckets": acct["buckets"],
             "bucket_groups": acct["bucket_groups"],
+            "reserve_held": acct.get("reserve_held", False),
+            "reserve_buffer": acct.get("reserve_buffer"),
             "models": plan.get("models") or [],
             "cooldown": plan_cd,
         }
@@ -487,6 +829,10 @@ def resolve_candidates(
     repo_vis: str,
     active_cooldowns: Optional[Dict[str, Dict[str, Any]]] = None,
     threshold: Optional[int] = None,
+    *,
+    ignore_reserve: bool = False,
+    now_ms: Optional[int] = None,
+    model_catalog_lookup: Optional[Callable[[str], Dict[str, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     profiles = models_cfg.get("profiles") or {}
     effective_profile = resolve_profile_name(models_cfg, profile_name, repo_vis)
@@ -534,11 +880,27 @@ def resolve_candidates(
             bgroup = pstate["bucket_groups"][bucket_name]
             model_usage = dict(bgroup.get("usage") or {})
             if bgroup.get("exhausted"):
-                skipped.append({
-                    "entry": entry,
-                    "reason": f"bucket '{bucket_name}' exhausted ({bgroup.get('max_used_percent')}% >= {eff_threshold}%)",
-                })
-                continue
+                if bgroup.get("reserve_held") and not ignore_reserve:
+                    rb = bgroup.get("reserve_buffer") or {}
+                    used = rb.get("used_percent", bgroup.get("max_used_percent"))
+                    eff = rb.get("effective_threshold")
+                    hrs = rb.get("hours_to_reset")
+                    rel = rb.get("release_within_hours", 24)
+                    try:
+                        detail = f"{float(used):.1f}% >= {eff}% with {float(hrs):.1f}h > {rel}h until reset"
+                    except (TypeError, ValueError):
+                        detail = f"{used}% >= {eff}% until reset"
+                    skipped.append({
+                        "entry": entry,
+                        "reason": f"bucket '{bucket_name}' held by weekly reserve buffer ({detail})",
+                    })
+                    continue
+                if not (bgroup.get("reserve_held") and ignore_reserve):
+                    skipped.append({
+                        "entry": entry,
+                        "reason": f"bucket '{bucket_name}' exhausted ({bgroup.get('max_used_percent')}% >= {eff_threshold}%)",
+                    })
+                    continue
 
         # Model- or bucket-level 429 cooldown check
         cd = cooldown_mod.matching_cooldown(pname, model_id=model_id, bucket=bucket_name, active_entries=cd_map)
@@ -550,16 +912,29 @@ def resolve_candidates(
             continue
 
         effort = m_cfg.get("effort", default_effort)
-        candidates.append({
+        effective_model = model_id
+        display_name: Optional[str] = None
+        resolved_from: Optional[str] = None
+        if model_catalog_lookup is not None:
+            try:
+                catalog = model_catalog_lookup(pstate["agent"]) or {}
+            except Exception:
+                catalog = {}
+            effective_model, display_name, resolved_from = resolve_latest_model(model_id, catalog)
+        candidate = {
             "plan": pname,
             "tier": pstate["tier"],
             "agent": pstate["agent"],
-            "model": model_id,
+            "model": effective_model,
+            "model_display_name": display_name,
             "bucket": bucket_name,
             "effort": effort,
             "usage": model_usage,
-            "args": format_dispatch_args(pstate["agent"], model_id, effort, agents_cfg),
-        })
+            "args": format_dispatch_args(pstate["agent"], effective_model, effort, agents_cfg),
+        }
+        if resolved_from:
+            candidate["resolved_from"] = resolved_from
+        candidates.append(candidate)
 
     return candidates, skipped
 
@@ -986,6 +1361,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repo-path", type=Path, default=None, help="Local repo path; derives visibility via git origin + gh, fail-closed to private")
     ap.add_argument("--repos-policy", type=Path, default=None, help="Local exemption registry (default policy/repos.local.yaml)")
     ap.add_argument("--threshold", type=int, default=None, help="Quota exhaustion threshold percent (default from policy)")
+    ap.add_argument("--ignore-reserve", action="store_true", help="Bypass the weekly reserve buffer (full quota up to threshold)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     return ap
 
@@ -1041,7 +1417,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     installed = extract_installed_agents(inst_data)
     accounts_map = extract_accounts_map(acct_data)
     active_cooldowns = cooldown_mod.load_cooldowns()
-    plan_states = evaluate_plans(models_cfg, installed, accounts_map, active_cooldowns, threshold=args.threshold)
+    ignore_reserve = bool(args.ignore_reserve or args.threshold is not None)
+    plan_states = evaluate_plans(
+        models_cfg,
+        installed,
+        accounts_map,
+        active_cooldowns,
+        threshold=args.threshold,
+        ignore_reserve=ignore_reserve,
+    )
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
     if args.role or args.task_nature:
@@ -1062,6 +1446,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 repo_vis,
                 active_cooldowns=active_cooldowns,
                 threshold=args.threshold,
+                ignore_reserve=ignore_reserve,
+                model_catalog_lookup=lambda agent: model_catalog_for_agent(agent, orca_cmd=orca),
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -1100,7 +1486,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 for i, c in enumerate(candidates, 1):
                     b = f" bucket={c['bucket']}" if c.get("bucket") else ""
                     u = f" usage={c['usage']}" if c.get("usage") else ""
-                    print(f"  {i}. [{c['plan']} ({c['tier']}){b}] {c['args']}{u}")
+                    label = f' label="{c["model_display_name"]}"' if c.get("model_display_name") else ""
+                    print(f"  {i}. [{c['plan']} ({c['tier']}){b}] {c['args']}{u}{label}")
             else:
                 print("  NO AVAILABLE CANDIDATES")
             for s in skipped:
@@ -1146,6 +1533,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             if p.get("bucket_groups"):
                 for gname, ginfo in p["bucket_groups"].items():
                     gstate = "EXHAUSTED" if ginfo["exhausted"] else "ok"
+                    if ginfo.get("reserve_held"):
+                        gstate = "RESERVE HELD"
                     print(f"      bucket[{gname}]: {gstate} {ginfo['usage']}")
         if active_cooldowns:
             print("active cooldowns:")

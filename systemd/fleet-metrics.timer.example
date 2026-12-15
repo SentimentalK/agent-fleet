@@ -1,0 +1,11 @@
+[Unit]
+Description=Push agent-fleet fleet_* metrics every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+RandomizedDelaySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

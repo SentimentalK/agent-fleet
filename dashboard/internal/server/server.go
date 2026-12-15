@@ -50,15 +50,18 @@ type Config struct {
 
 // Server is the root http.Handler.
 type Server struct {
-	cfg        Config
-	store      *store.Store
-	index      []byte
-	css        []byte
-	js         []byte
-	markdown   []byte
-	login      *template.Template
-	sessionKey []byte
-	limiter    *loginLimiter
+	cfg             Config
+	store           *store.Store
+	index           []byte
+	css             []byte
+	js              []byte
+	markdown        []byte
+	cssVersion      string
+	appVersion      string
+	markdownVersion string
+	login           *template.Template
+	sessionKey      []byte
+	limiter         *loginLimiter
 }
 
 // New loads the embedded assets and returns a ready handler.
@@ -87,15 +90,29 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse login template: %w", err)
 	}
+	cssVersion := assetVersion(css)
+	appVersion := assetVersion(js)
+	markdownVersion := assetVersion(markdown)
+	indexHTML := strings.ReplaceAll(string(index), "__CSS_VERSION__", cssVersion)
+	indexHTML = strings.ReplaceAll(indexHTML, "__MARKDOWN_VERSION__", markdownVersion)
+	indexHTML = strings.ReplaceAll(indexHTML, "__APP_VERSION__", appVersion)
+	for _, token := range []string{"__CSS_VERSION__", "__MARKDOWN_VERSION__", "__APP_VERSION__"} {
+		if strings.Contains(indexHTML, token) {
+			return nil, fmt.Errorf("index HTML contains unresolved asset version token %s", token)
+		}
+	}
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		index:    index,
-		css:      css,
-		js:       js,
-		markdown: markdown,
-		login:    login,
-		limiter:  newLoginLimiter(),
+		cfg:             cfg,
+		store:           st,
+		index:           []byte(indexHTML),
+		css:             css,
+		js:              js,
+		markdown:        markdown,
+		cssVersion:      cssVersion,
+		appVersion:      appVersion,
+		markdownVersion: markdownVersion,
+		login:           login,
+		limiter:         newLoginLimiter(),
 	}
 	if cfg.UIToken != "" {
 		s.sessionKey = deriveSessionKey(cfg.UIToken)
@@ -140,17 +157,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !allow(w, r, http.MethodGet, http.MethodHead) {
 			return
 		}
-		writeAsset(w, s.css, "text/css; charset=utf-8", "no-cache")
+		writeVersionedAsset(w, r, s.css, "text/css; charset=utf-8", s.cssVersion)
 	case path == "/app.js":
 		if !allow(w, r, http.MethodGet, http.MethodHead) {
 			return
 		}
-		writeAsset(w, s.js, "text/javascript; charset=utf-8", "no-cache")
+		writeVersionedAsset(w, r, s.js, "text/javascript; charset=utf-8", s.appVersion)
 	case path == "/markdown.js":
 		if !allow(w, r, http.MethodGet, http.MethodHead) {
 			return
 		}
-		writeAsset(w, s.markdown, "text/javascript; charset=utf-8", "no-cache")
+		writeVersionedAsset(w, r, s.markdown, "text/javascript; charset=utf-8", s.markdownVersion)
 	case path == "/metrics":
 		s.handleMetrics(w, r)
 	case strings.HasPrefix(path, "/item/"):
@@ -214,6 +231,19 @@ func writeAsset(w http.ResponseWriter, body []byte, contentType, cacheControl st
 	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func writeVersionedAsset(w http.ResponseWriter, r *http.Request, body []byte, contentType, version string) {
+	cacheControl := "no-cache"
+	if version != "" && r.URL.Query().Get("v") == version {
+		cacheControl = "public, max-age=31536000, immutable"
+	}
+	writeAsset(w, body, contentType, cacheControl)
+}
+
+func assetVersion(body []byte) string {
+	sum := sha256.Sum256(body)
+	return fmt.Sprintf("%x", sum[:6])
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
