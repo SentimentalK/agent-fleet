@@ -19,7 +19,7 @@
      | `public` | `lite`（DeepSeek） | `brain`（AGY `claude-opus-5-5` / `gemini-4-neon`） |
      | `private` | `pro`（仅 all-repo 订阅） | `brain` |
 
-     两者都不传时沿用旧默认（`public → lite`、`private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问你。
+     两者都不传时沿用旧默认（`public → lite`、`private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问你。距重置 >24h 时对 brain/pro 周额度默认预留 20% 缓冲（由 policy/models.yaml 与 probe.py 强制）以保障 Home Chat 与日常交互，临近重置（≤24h）再放开吃满；触及缓冲线时安静排队，绝不降级给手脚。
    - **常驻规则 3（算力以 `host-telemetry` 为唯一真相源）**：主机容量与并发调度以 `host-telemetry` 实时指标为准——空闲主机充分吃满算力，本机 GPU / 游戏负载升高时动态限流并将重活卸载至远端或云端，不靠静态猜测。
    - 遇到上游 429 或瞬时故障时，用 `tools/cooldown.py set` 写入短 TTL 冷却并顺位切到下一个可用候选。
 3. **可复用自动化归 `ceo-agent-runtime`**（`~/codes/ceo-agent-runtime`）：

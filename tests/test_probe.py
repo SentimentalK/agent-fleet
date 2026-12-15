@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -468,6 +469,377 @@ class TwoAxisRoutingTests(unittest.TestCase):
                 routing = profile.get("routing") or {}
                 probe.resolve_role_name(self.models_cfg, routing, role)
         self.assertNotIn("lite", profiles["brain"]["allowed_tiers"])
+
+
+class WeeklyReserveTests(unittest.TestCase):
+    NOW_MS = 1_800_000_000_000
+    HOUR_MS = 3_600_000
+
+    def setUp(self) -> None:
+        self.models_cfg = probe.load_yaml(REPO_ROOT / "policy" / "models.yaml")
+
+    def _ag_rate_limits(self, **overrides):
+        resets = self.NOW_MS + 96 * self.HOUR_MS
+        rate_limits = {
+            "claude": {
+                "provider": "claude",
+                "status": "error",
+                "error": "Sign in again to use this account.",
+                "session": None,
+                "weekly": None,
+            },
+            "opencodeGo": {
+                "provider": "opencode-go",
+                "status": "ok",
+                "session": {"usedPercent": 0, "windowMinutes": 300, "resetsAt": self.NOW_MS + self.HOUR_MS},
+                "weekly": {"usedPercent": 14, "windowMinutes": 10080, "resetsAt": resets},
+                "monthly": {"usedPercent": 8, "windowMinutes": 43200, "resetsAt": self.NOW_MS + 30 * self.HOUR_MS},
+            },
+            "antigravity": {
+                "provider": "antigravity",
+                "status": "ok",
+                "session": {"usedPercent": 10, "windowMinutes": 300, "resetsAt": self.NOW_MS + self.HOUR_MS},
+                "weekly": {"usedPercent": 82, "windowMinutes": 10080, "resetsAt": resets},
+                "buckets": [
+                    {
+                        "id": "gemini-weekly",
+                        "group": "Gemini Models",
+                        "windowName": "weekly",
+                        "usedPercent": 82,
+                        "windowMinutes": 10080,
+                        "resetsAt": resets,
+                    },
+                    {
+                        "id": "gemini-5h",
+                        "group": "Gemini Models",
+                        "windowName": "session",
+                        "usedPercent": 10,
+                        "windowMinutes": 300,
+                        "resetsAt": self.NOW_MS + self.HOUR_MS,
+                    },
+                    {
+                        "id": "3p-weekly",
+                        "group": "Claude and GPT models",
+                        "windowName": "weekly",
+                        "usedPercent": 0,
+                        "windowMinutes": 10080,
+                        "resetsAt": resets,
+                    },
+                    {
+                        "id": "3p-5h",
+                        "group": "Claude and GPT models",
+                        "windowName": "session",
+                        "usedPercent": 0,
+                        "windowMinutes": 300,
+                        "resetsAt": self.NOW_MS + self.HOUR_MS,
+                    },
+                ],
+            },
+        }
+        for plan_key, bucket_id, value in overrides.get("buckets", []):
+            for bucket in rate_limits[plan_key]["buckets"]:
+                if bucket["id"] == bucket_id:
+                    bucket["usedPercent"] = value
+        if "weekly_resets" in overrides:
+            rate_limits["antigravity"]["weekly"]["resetsAt"] = overrides["weekly_resets"]
+        if "gemini_weekly_resets" in overrides:
+            for bucket in rate_limits["antigravity"]["buckets"]:
+                if bucket["id"] == "gemini-weekly":
+                    if overrides["gemini_weekly_resets"] is None:
+                        bucket.pop("resetsAt", None)
+                    else:
+                        bucket["resetsAt"] = overrides["gemini_weekly_resets"]
+        if "tp_weekly_resets" in overrides:
+            for bucket in rate_limits["antigravity"]["buckets"]:
+                if bucket["id"] == "3p-weekly":
+                    bucket["resetsAt"] = overrides["tp_weekly_resets"]
+        if "gemini_weekly_pct" in overrides:
+            for bucket in rate_limits["antigravity"]["buckets"]:
+                if bucket["id"] == "gemini-weekly":
+                    bucket["usedPercent"] = overrides["gemini_weekly_pct"]
+        if "tp_weekly_pct" in overrides:
+            for bucket in rate_limits["antigravity"]["buckets"]:
+                if bucket["id"] == "3p-weekly":
+                    bucket["usedPercent"] = overrides["tp_weekly_pct"]
+        return rate_limits
+
+    def _payload(self, rate_limits):
+        return {"ok": True, "result": {"rateLimits": rate_limits}}
+
+    def _run_cli(self, argv, rate_limits):
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"FLEET_STATE_DIR": tmp}),
+                mock.patch.object(probe, "resolve_orca", return_value="orca-ide"),
+                mock.patch.object(
+                    probe,
+                    "run_orca_json",
+                    side_effect=[(MOCK_INSTALLED, None), (self._payload(rate_limits), None)],
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = probe.main(argv)
+        return rc, buf.getvalue()
+
+    def test_usage_windows_preserves_resets_at_and_window_minutes(self) -> None:
+        rate_limits = self._ag_rate_limits()
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"omp", "antigravity"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        opencode = states["OpenCode Go"]
+        self.assertEqual(opencode["usage"], {"session": 0.0, "weekly": 14.0, "monthly": 8.0})
+        self.assertEqual(opencode["usage_windows"]["session"]["windowMinutes"], 300)
+        self.assertEqual(opencode["usage_windows"]["session"]["resetsAt"], self.NOW_MS + self.HOUR_MS)
+        self.assertEqual(opencode["usage_windows"]["weekly"]["usedPercent"], 14.0)
+        self.assertEqual(opencode["usage_windows"]["weekly"]["resetsAt"], self.NOW_MS + 96 * self.HOUR_MS)
+        ag = states["Antigravity"]
+        self.assertEqual(ag["usage_windows"]["weekly"]["windowMinutes"], 10080)
+        self.assertEqual(ag["usage_windows"]["weekly"]["resetsAt"], self.NOW_MS + 96 * self.HOUR_MS)
+
+    def test_reserve_buffer_blocks_82_percent_when_reset_over_24h_away(self) -> None:
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=82)
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini = states["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertTrue(gemini["exhausted"])
+        self.assertTrue(gemini["reserve_held"])
+        self.assertEqual(gemini["reserve_buffer"]["effective_threshold"], 80)
+        self.assertEqual(gemini["reserve_buffer"]["buffer_percent"], 20)
+        self.assertAlmostEqual(gemini["reserve_buffer"]["hours_to_reset"], 96.0, places=1)
+
+        candidates, skipped = probe.resolve_candidates(
+            self.models_cfg, states, "pro", "Master", "private", active_cooldowns={}
+        )
+        self.assertNotIn("gemini-4-neon", [c["model"] for c in candidates])
+        gemini_skips = [s["reason"] for s in skipped if "gemini-4-neon" in s["entry"]]
+        self.assertTrue(gemini_skips)
+        self.assertIn("bucket 'gemini' held by weekly reserve buffer", gemini_skips[0])
+        self.assertIn("82.0% >= 80%", gemini_skips[0])
+        self.assertIn("> 24h until reset", gemini_skips[0])
+
+    def test_reserve_buffer_allows_75_percent_when_reset_over_24h_away(self) -> None:
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=75)
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini = states["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertFalse(gemini["exhausted"])
+        self.assertFalse(gemini["reserve_held"])
+        candidates, _ = probe.resolve_candidates(
+            self.models_cfg, states, "pro", "Master", "private", active_cooldowns={}
+        )
+        self.assertIn("gemini-4-neon", [c["model"] for c in candidates])
+
+    def test_reserve_buffer_releases_within_24h_of_reset(self) -> None:
+        resets = self.NOW_MS + 12 * self.HOUR_MS
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=88, gemini_weekly_resets=resets)
+        decision = probe.evaluate_weekly_reserve(
+            self.models_cfg,
+            "pro",
+            "gemini-weekly",
+            {"usedPercent": 88, "windowMinutes": 10080, "resetsAt": resets},
+            95,
+            now_ms=self.NOW_MS,
+        )
+        self.assertFalse(decision["active"])
+        self.assertEqual(decision["effective_threshold"], 95)
+        self.assertAlmostEqual(decision["hours_to_reset"], 12.0, places=1)
+
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini = states["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertFalse(gemini["exhausted"])
+        self.assertFalse(gemini["reserve_held"])
+        candidates, _ = probe.resolve_candidates(
+            self.models_cfg, states, "pro", "Master", "private", active_cooldowns={}
+        )
+        self.assertIn("gemini-4-neon", [c["model"] for c in candidates])
+
+    def test_reserve_buffer_missing_resets_at_falls_back_to_base_threshold(self) -> None:
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=88, gemini_weekly_resets=None)
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini = states["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertFalse(gemini["exhausted"])
+        self.assertFalse(gemini["reserve_held"])
+
+        decision = probe.evaluate_weekly_reserve(
+            self.models_cfg,
+            "pro",
+            "gemini-weekly",
+            {"usedPercent": 88, "windowMinutes": 10080},
+            95,
+            now_ms=self.NOW_MS,
+        )
+        self.assertEqual(
+            decision,
+            {"active": False, "effective_threshold": 95, "buffer_percent": 20, "hours_to_reset": None},
+        )
+
+        rate_limits_exhausted = self._ag_rate_limits(gemini_weekly_pct=96, gemini_weekly_resets=None)
+        states_exhausted = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits_exhausted,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini_exhausted = states_exhausted["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertTrue(gemini_exhausted["exhausted"])
+        self.assertFalse(gemini_exhausted["reserve_held"])
+
+    def test_monthly_window_never_uses_weekly_reserve_buffer(self) -> None:
+        resets = self.NOW_MS + 20 * 24 * self.HOUR_MS
+        rate_limits = {
+            "claude": {
+                "provider": "claude",
+                "status": "ok",
+                "session": {
+                    "usedPercent": 10,
+                    "windowMinutes": 300,
+                    "resetsAt": self.NOW_MS + self.HOUR_MS,
+                },
+                "weekly": {
+                    "usedPercent": 20,
+                    "windowMinutes": 10080,
+                    "resetsAt": self.NOW_MS + 96 * self.HOUR_MS,
+                },
+                "monthly": {
+                    "usedPercent": 85.0,
+                    "windowMinutes": 43200,
+                    "resetsAt": resets,
+                },
+            }
+        }
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"claude"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        plan = states["Claude"]
+        self.assertEqual(plan["account_status"], "ok")
+        self.assertFalse(plan["reserve_held"])
+        decision = probe.evaluate_weekly_reserve(
+            self.models_cfg,
+            "pro",
+            "monthly",
+            {"usedPercent": 85.0, "windowMinutes": 43200, "resetsAt": resets},
+            95,
+            now_ms=self.NOW_MS,
+        )
+        self.assertFalse(decision["active"])
+        self.assertEqual(decision["effective_threshold"], 95)
+
+    def test_normal_exhaustion_dominates_reserve_held_bucket_in_same_group(self) -> None:
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=82, tp_weekly_pct=82)
+        for bucket in rate_limits["antigravity"]["buckets"]:
+            if bucket["id"] == "gemini-5h":
+                bucket["usedPercent"] = 98
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        gemini = states["Antigravity"]["bucket_groups"]["gemini"]
+        self.assertTrue(gemini["exhausted"])
+        self.assertFalse(gemini["reserve_held"])
+        self.assertNotIn("reserve_buffer", gemini)
+        self.assertEqual(states["Antigravity"]["account_status"], "exhausted")
+        self.assertFalse(states["Antigravity"]["reserve_held"])
+        reasons = "; ".join(states["Antigravity"]["reasons"])
+        self.assertIn("all buckets exhausted", reasons)
+        self.assertNotIn("held by weekly reserve buffer", reasons)
+
+    def test_brain_profile_returns_zero_candidates_when_all_pro_weekly_buckets_held(self) -> None:
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=85, tp_weekly_pct=85)
+        states = probe.evaluate_plans(
+            self.models_cfg,
+            {"antigravity", "omp"},
+            rate_limits,
+            {},
+            now_ms=self.NOW_MS,
+        )
+        self.assertFalse(states["Antigravity"]["available"])
+        self.assertEqual(states["Antigravity"]["account_status"], "exhausted")
+        candidates, skipped = probe.resolve_candidates(
+            self.models_cfg, states, "brain", "Conductor", "public", active_cooldowns={}
+        )
+        self.assertEqual(candidates, [])
+        self.assertFalse(any(c["plan"] == "OpenCode Go" for c in candidates))
+        self.assertTrue(any("held by weekly reserve buffer" in s["reason"] or "weekly reserve buffer" in s["reason"] for s in skipped))
+
+        # CLI fails closed with exit 1, never degrading brain to lite.
+        resets = int(time.time() * 1000) + 96 * self.HOUR_MS
+        live_rate_limits = self._ag_rate_limits(
+            gemini_weekly_pct=85,
+            tp_weekly_pct=85,
+            gemini_weekly_resets=resets,
+            tp_weekly_resets=resets,
+        )
+        rc, out = self._run_cli(
+            ["--cognitive-tier", "brain", "--role", "Conductor", "--repo", "public", "--json"],
+            live_rate_limits,
+        )
+        self.assertEqual(rc, 1)
+        data = json.loads(out)
+        self.assertEqual(data["profile"], "brain")
+        self.assertEqual(data["candidates"], [])
+        self.assertFalse(any(c["plan"] == "OpenCode Go" for c in data["candidates"]))
+
+    def test_ignore_reserve_and_explicit_threshold_bypass_reserve_buffer(self) -> None:
+        resets = int(time.time() * 1000) + 96 * self.HOUR_MS
+        rate_limits = self._ag_rate_limits(gemini_weekly_pct=82, gemini_weekly_resets=resets)
+        rc, out = self._run_cli(
+            ["--profile", "pro", "--role", "Master", "--repo", "private", "--ignore-reserve", "--json"],
+            rate_limits,
+        )
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("gemini-4-neon", [c["model"] for c in data["candidates"]])
+
+        rc2, out2 = self._run_cli(
+            ["--profile", "pro", "--role", "Master", "--repo", "private", "--threshold", "95", "--json"],
+            rate_limits,
+        )
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(out2)
+        self.assertIn("gemini-4-neon", [c["model"] for c in data2["candidates"]])
+
+        without_bypass, out3 = self._run_cli(
+            ["--profile", "pro", "--role", "Master", "--repo", "private", "--json"],
+            rate_limits,
+        )
+        self.assertEqual(without_bypass, 0)
+        data3 = json.loads(out3)
+        self.assertNotIn("gemini-4-neon", [c["model"] for c in data3["candidates"]])
 
 
 if __name__ == "__main__":

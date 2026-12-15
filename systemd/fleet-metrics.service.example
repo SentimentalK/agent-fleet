@@ -1,0 +1,8 @@
+[Unit]
+Description=agent-fleet lightweight fleet_* Prometheus metrics exporter (oneshot)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/home/user/codes/agent-fleet/bin/fleet push-metrics --quiet-ok

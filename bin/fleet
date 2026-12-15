@@ -14,6 +14,7 @@ Commands:
   bootstrap      Idempotently preview or apply bot symlinks and templates
   sync-board     Publish this host's Orca Items to the fleet board
   publish-radar  Validate and publish a weekly model-market radar snapshot
+  push-metrics   Push lightweight fleet_* Prometheus metrics to host-telemetry
 EOF
 }
 
@@ -43,6 +44,9 @@ case "$cmd" in
     ;;
   publish-radar)
     exec python3 "$REPO_ROOT/tools/publish_radar.py" "$@"
+    ;;
+  push-metrics)
+    exec python3 "$REPO_ROOT/tools/push_metrics.py" "$@"
     ;;
   -h|--help|help)
     usage
