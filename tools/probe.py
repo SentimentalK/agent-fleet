@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -50,8 +50,11 @@ DEFAULT_COMPUTE_POLICY = REPO_ROOT / "policy" / "compute.yaml"
 DEFAULT_REPOS_POLICY = REPO_ROOT / "policy" / "repos.local.yaml"
 DEFAULT_THRESHOLD = 95
 DEFAULT_SUBPROCESS_TIMEOUT = 5
+MODEL_CATALOG_TIMEOUT = 1.5
 REPO_VISIBILITY_CACHE_TTL = 3600
 GITHUB_HOSTS = {"github.com", "www.github.com"}
+
+_MODEL_CATALOG_CACHE: Dict[str, Dict[str, str]] = {}
 
 ACCOUNT_KEY_MAP = {
     "antigravity": "antigravity",
@@ -147,6 +150,115 @@ def extract_installed_agents(inst_data: Optional[Dict[str, Any]]) -> Optional[Se
     if not isinstance(agents, list):
         return None
     return {a["id"] for a in agents if isinstance(a, dict) and isinstance(a.get("id"), str) and a.get("id")}
+
+
+def extract_model_catalog(models_data: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Extract {model_id: display_label} from `orca agent models --json` output."""
+    if not isinstance(models_data, dict):
+        return {}
+    res = models_data.get("result")
+    if not isinstance(res, dict):
+        return {}
+    models = res.get("models")
+    if not isinstance(models, list):
+        return {}
+    catalog: Dict[str, str] = {}
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        mid = entry.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        label = entry.get("label")
+        catalog[mid] = label.strip() if isinstance(label, str) and label.strip() else ""
+    return catalog
+
+
+def clear_model_catalog_cache() -> None:
+    _MODEL_CATALOG_CACHE.clear()
+
+
+def model_catalog_for_agent(
+    agent: str,
+    *,
+    orca_cmd: Optional[str] = None,
+    timeout: float = MODEL_CATALOG_TIMEOUT,
+) -> Dict[str, str]:
+    """Return the live model catalog for one agent, cached once per invocation."""
+    cached = _MODEL_CATALOG_CACHE.get(agent)
+    if cached is not None:
+        return cached
+    cmd = orca_cmd if orca_cmd is not None else resolve_orca()
+    catalog: Dict[str, str] = {}
+    if cmd:
+        try:
+            data, err = run_orca_json(cmd, "agent", "models", "--agent", agent, timeout=timeout)
+            if err is None:
+                catalog = extract_model_catalog(data)
+        except Exception:
+            catalog = {}
+    _MODEL_CATALOG_CACHE[agent] = catalog
+    return catalog
+
+
+_DISPLAY_REVISION_RE = re.compile(r"(?:^|[\s_/-])(\d{8}|\d{4})(?=$|[\s_/-])")
+
+
+def _display_revision_token(label: Optional[str]) -> Optional[str]:
+    if not label:
+        return None
+    matches = _DISPLAY_REVISION_RE.findall(label)
+    return matches[-1] if matches else None
+
+
+def _revision_sort_key(token: str) -> Tuple[int, int]:
+    if len(token) > 4:
+        return (int(token[-4:]), int(token))
+    return (int(token), int(token))
+
+
+def _revision_is_newer(candidate: str, base: Optional[str]) -> bool:
+    if not candidate.isdigit():
+        return False
+    if base is None or not base.isdigit():
+        return True
+    if len(candidate) > 4 and len(base) > 4:
+        return int(candidate) > int(base)
+    cand_date = int(candidate[-4:])
+    base_date = int(base[-4:])
+    if cand_date != base_date:
+        return cand_date > base_date
+    return False
+
+
+def resolve_latest_model(
+    model_id: str,
+    catalog: Optional[Dict[str, str]],
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Resolve a configured model ID against its live catalog.
+
+    Returns (effective_model_id, live_display_name, resolved_from). A dated
+    revision sibling (`<id>-<digits>` or `<id>:<digits>`) is selected only when
+    it is strictly newer than any date in the base alias's display name.
+    """
+    if not catalog:
+        return model_id, None, None
+    base_display = catalog.get(model_id) or None
+    sibling_re = re.compile(rf"^{re.escape(model_id)}[-:](\d+)$")
+    dated: List[Tuple[str, str]] = []
+    for cid in catalog:
+        if not isinstance(cid, str):
+            continue
+        match = sibling_re.match(cid)
+        if match:
+            dated.append((match.group(1), cid))
+    if not dated:
+        return model_id, base_display, None
+    newest_token, newest_id = max(dated, key=lambda item: _revision_sort_key(item[0]))
+    base_token = _display_revision_token(base_display)
+    if _revision_is_newer(newest_token, base_token):
+        return newest_id, catalog.get(newest_id) or None, model_id
+    return model_id, base_display, None
 
 
 def extract_accounts_map(acct_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -720,6 +832,7 @@ def resolve_candidates(
     *,
     ignore_reserve: bool = False,
     now_ms: Optional[int] = None,
+    model_catalog_lookup: Optional[Callable[[str], Dict[str, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     profiles = models_cfg.get("profiles") or {}
     effective_profile = resolve_profile_name(models_cfg, profile_name, repo_vis)
@@ -799,16 +912,29 @@ def resolve_candidates(
             continue
 
         effort = m_cfg.get("effort", default_effort)
-        candidates.append({
+        effective_model = model_id
+        display_name: Optional[str] = None
+        resolved_from: Optional[str] = None
+        if model_catalog_lookup is not None:
+            try:
+                catalog = model_catalog_lookup(pstate["agent"]) or {}
+            except Exception:
+                catalog = {}
+            effective_model, display_name, resolved_from = resolve_latest_model(model_id, catalog)
+        candidate = {
             "plan": pname,
             "tier": pstate["tier"],
             "agent": pstate["agent"],
-            "model": model_id,
+            "model": effective_model,
+            "model_display_name": display_name,
             "bucket": bucket_name,
             "effort": effort,
             "usage": model_usage,
-            "args": format_dispatch_args(pstate["agent"], model_id, effort, agents_cfg),
-        })
+            "args": format_dispatch_args(pstate["agent"], effective_model, effort, agents_cfg),
+        }
+        if resolved_from:
+            candidate["resolved_from"] = resolved_from
+        candidates.append(candidate)
 
     return candidates, skipped
 
@@ -1321,6 +1447,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 active_cooldowns=active_cooldowns,
                 threshold=args.threshold,
                 ignore_reserve=ignore_reserve,
+                model_catalog_lookup=lambda agent: model_catalog_for_agent(agent, orca_cmd=orca),
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -1359,7 +1486,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 for i, c in enumerate(candidates, 1):
                     b = f" bucket={c['bucket']}" if c.get("bucket") else ""
                     u = f" usage={c['usage']}" if c.get("usage") else ""
-                    print(f"  {i}. [{c['plan']} ({c['tier']}){b}] {c['args']}{u}")
+                    label = f' label="{c["model_display_name"]}"' if c.get("model_display_name") else ""
+                    print(f"  {i}. [{c['plan']} ({c['tier']}){b}] {c['args']}{u}{label}")
             else:
                 print("  NO AVAILABLE CANDIDATES")
             for s in skipped:

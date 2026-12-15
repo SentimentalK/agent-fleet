@@ -842,5 +842,181 @@ class WeeklyReserveTests(unittest.TestCase):
         self.assertNotIn("gemini-4-neon", [c["model"] for c in data3["candidates"]])
 
 
+class LatestModelResolutionTests(unittest.TestCase):
+    BASE = "opencode-go/deepseek-v4.1-flash"
+
+    def setUp(self) -> None:
+        probe.clear_model_catalog_cache()
+        self.models_cfg = probe.load_yaml(REPO_ROOT / "policy" / "models.yaml")
+        installed = probe.extract_installed_agents(MOCK_INSTALLED)
+        accounts = probe.extract_accounts_map(make_accounts_payload(claude_ok=False))
+        self.plan_states = probe.evaluate_plans(self.models_cfg, installed, accounts, {})
+
+    def tearDown(self) -> None:
+        probe.clear_model_catalog_cache()
+
+    def _public_candidates(self, catalog: dict):
+        candidates, _ = probe.resolve_candidates(
+            self.models_cfg,
+            self.plan_states,
+            "lite",
+            "coding",
+            "public",
+            active_cooldowns={},
+            model_catalog_lookup=lambda agent: catalog,
+        )
+        return candidates
+
+    def test_undated_rolling_alias_keeps_live_display_name(self) -> None:
+        candidates = self._public_candidates({self.BASE: "DeepSeek V4.1 Flash 1214"})
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["model"], self.BASE)
+        self.assertEqual(candidate["model_display_name"], "DeepSeek V4.1 Flash 1214")
+        self.assertNotIn("resolved_from", candidate)
+        self.assertEqual(
+            candidate["args"], f"--agent omp --model {self.BASE} --effort high"
+        )
+
+    def test_newer_dated_sibling_upgrades_rolling_alias(self) -> None:
+        catalog = {
+            self.BASE: "DeepSeek V4.1 Flash 1017",
+            f"{self.BASE}-1214": "DeepSeek V4.1 Flash 1214",
+        }
+        candidate = self._public_candidates(catalog)[0]
+        self.assertEqual(candidate["model"], f"{self.BASE}-1214")
+        self.assertEqual(candidate["model_display_name"], "DeepSeek V4.1 Flash 1214")
+        self.assertEqual(candidate["resolved_from"], self.BASE)
+        self.assertIn(f"--model {self.BASE}-1214", candidate["args"])
+
+    def test_colon_dated_sibling_also_upgrades(self) -> None:
+        catalog = {
+            self.BASE: "DeepSeek V4.1 Flash 1017",
+            f"{self.BASE}:20261214": "DeepSeek V4.1 Flash 1214",
+        }
+        candidate = self._public_candidates(catalog)[0]
+        self.assertEqual(candidate["model"], f"{self.BASE}:20261214")
+        self.assertEqual(candidate["resolved_from"], self.BASE)
+
+    def test_older_or_equal_dated_sibling_keeps_rolling_alias(self) -> None:
+        catalog = {
+            self.BASE: "DeepSeek V4.1 Flash 1214",
+            f"{self.BASE}-1017": "DeepSeek V4.1 Flash 1017",
+            f"{self.BASE}-1214": "DeepSeek V4.1 Flash 1214",
+        }
+        candidate = self._public_candidates(catalog)[0]
+        self.assertEqual(candidate["model"], self.BASE)
+        self.assertEqual(candidate["model_display_name"], "DeepSeek V4.1 Flash 1214")
+        self.assertNotIn("resolved_from", candidate)
+
+    def test_unrelated_suffixes_are_strictly_ignored(self) -> None:
+        catalog = {self.BASE: "DeepSeek V4.1 Flash 1017"}
+        for suffix in (
+            "-fast",
+            "-free",
+            "-vision-exp",
+            "-thinking",
+            "-uncensored",
+            "-abliterated",
+            "-free-1214",
+            "-thinking-9999",
+        ):
+            catalog[self.BASE + suffix] = f"DeepSeek V4.1 Flash {suffix}"
+        candidate = self._public_candidates(catalog)[0]
+        self.assertEqual(candidate["model"], self.BASE)
+        self.assertEqual(candidate["model_display_name"], "DeepSeek V4.1 Flash 1017")
+        self.assertNotIn("resolved_from", candidate)
+
+    def test_graceful_fallback_when_catalog_fails_or_times_out(self) -> None:
+        with mock.patch.object(
+            probe, "run_orca_json", return_value=(None, "timeout after 1.5s")
+        ):
+            catalog = probe.model_catalog_for_agent("omp", orca_cmd="orca-ide")
+        self.assertEqual(catalog, {})
+        self.assertEqual(probe.resolve_latest_model(self.BASE, catalog), (self.BASE, None, None))
+
+        probe.clear_model_catalog_cache()
+        with mock.patch.object(
+            probe, "run_orca_json", side_effect=TimeoutError("timed out")
+        ):
+            catalog = probe.model_catalog_for_agent("omp", orca_cmd="orca-ide")
+        self.assertEqual(catalog, {})
+        self.assertEqual(probe.resolve_latest_model(self.BASE, catalog), (self.BASE, None, None))
+
+        probe.clear_model_catalog_cache()
+        with mock.patch.object(probe, "run_orca_json") as mocked:
+            catalog = probe.model_catalog_for_agent("omp", orca_cmd="")
+        self.assertEqual(catalog, {})
+        mocked.assert_not_called()
+        self.assertEqual(probe.resolve_latest_model(self.BASE, catalog), (self.BASE, None, None))
+
+    def test_catalog_answered_once_per_agent(self) -> None:
+        payload = {
+            "ok": True,
+            "result": {
+                "models": [{"id": self.BASE, "label": "DeepSeek V4.1 Flash 1214"}]
+            },
+        }
+        with mock.patch.object(
+            probe, "run_orca_json", return_value=(payload, None)
+        ) as mocked:
+            first = probe.model_catalog_for_agent("omp", orca_cmd="orca-ide")
+            second = probe.model_catalog_for_agent("omp", orca_cmd="orca-ide")
+        self.assertEqual(first, second)
+        self.assertEqual(first, {self.BASE: "DeepSeek V4.1 Flash 1214"})
+        mocked.assert_called_once()
+        args, kwargs = mocked.call_args
+        self.assertEqual(args[:4], ("orca-ide", "agent", "models", "--agent"))
+        self.assertEqual(args[4], "omp")
+        self.assertEqual(kwargs.get("timeout"), probe.MODEL_CATALOG_TIMEOUT)
+
+    def _run_cli(self, argv, catalog_payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"FLEET_STATE_DIR": tmp}),
+                mock.patch.object(probe, "resolve_orca", return_value="orca-ide"),
+                mock.patch.object(
+                    probe,
+                    "run_orca_json",
+                    side_effect=[
+                        (MOCK_INSTALLED, None),
+                        (make_accounts_payload(claude_ok=False), None),
+                        (catalog_payload, None),
+                    ],
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = probe.main(argv)
+        return rc, buf.getvalue()
+
+    def test_cli_json_and_text_surface_display_name_and_upgrade(self) -> None:
+        catalog_payload = {
+            "ok": True,
+            "result": {
+                "models": [
+                    {"id": self.BASE, "label": "DeepSeek V4.1 Flash 1017"},
+                    {"id": f"{self.BASE}-1214", "label": "DeepSeek V4.1 Flash 1214"},
+                ]
+            },
+        }
+        rc, out = self._run_cli(
+            ["--profile", "lite", "--role", "Master", "--repo", "public", "--json"],
+            catalog_payload,
+        )
+        self.assertEqual(rc, 0)
+        candidate = json.loads(out)["candidates"][0]
+        self.assertEqual(candidate["model"], f"{self.BASE}-1214")
+        self.assertEqual(candidate["model_display_name"], "DeepSeek V4.1 Flash 1214")
+        self.assertEqual(candidate["resolved_from"], self.BASE)
+
+        probe.clear_model_catalog_cache()
+        rc_text, out_text = self._run_cli(
+            ["--profile", "lite", "--role", "Master", "--repo", "public"], catalog_payload
+        )
+        self.assertEqual(rc_text, 0)
+        self.assertIn('label="DeepSeek V4.1 Flash 1214"', out_text)
+
+
 if __name__ == "__main__":
     unittest.main()
