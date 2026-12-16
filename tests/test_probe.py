@@ -41,6 +41,8 @@ def make_accounts_payload(
     tp_5h: int = 0,
     tp_weekly: int = 0,
     opencode_weekly: int = 14,
+    opencode_status: str = "ok",
+    opencode_error: str | None = None,
 ) -> dict:
     return {
         "ok": True,
@@ -55,7 +57,8 @@ def make_accounts_payload(
                 },
                 "opencodeGo": {
                     "provider": "opencode-go",
-                    "status": "ok",
+                    "status": opencode_status,
+                    "error": opencode_error,
                     "session": {"usedPercent": 0},
                     "weekly": {"usedPercent": opencode_weekly},
                     "monthly": {"usedPercent": 8},
@@ -469,6 +472,116 @@ class TwoAxisRoutingTests(unittest.TestCase):
                 routing = profile.get("routing") or {}
                 probe.resolve_role_name(self.models_cfg, routing, role)
         self.assertNotIn("lite", profiles["brain"]["allowed_tiers"])
+
+
+class HydrogenPolicyTests(unittest.TestCase):
+    HANDS_ROLES = ("coding", "review", "autonomous", "gathering")
+
+    def setUp(self) -> None:
+        self.models_cfg = probe.load_yaml(REPO_ROOT / "policy" / "models.yaml")
+
+    def _plan_states(self, accounts: dict) -> dict:
+        installed = probe.extract_installed_agents(MOCK_INSTALLED)
+        accounts_map = probe.extract_accounts_map(accounts)
+        return probe.evaluate_plans(self.models_cfg, installed, accounts_map, {})
+
+    def _assert_hydrogen_hands(self, plan_states: dict, repo_vis: str) -> None:
+        for role in self.HANDS_ROLES:
+            candidates, _ = probe.resolve_candidates(
+                self.models_cfg, plan_states, "pro", role, repo_vis, active_cooldowns={}
+            )
+            self.assertTrue(candidates, f"{repo_vis}/{role}")
+            self.assertEqual((candidates[0]["plan"], candidates[0]["model"]), ("Antigravity", "gemini-4-hydrogen"), f"{repo_vis}/{role}")
+            models = [c["model"] for c in candidates]
+            self.assertNotIn("gemini-4-neon", models, f"{repo_vis}/{role}")
+            self.assertLess(models.index("gemini-4-hydrogen"), models.index("gemini-4-carbon"), f"{repo_vis}/{role}")
+            if "claude-sonnet-5-5" in models:
+                self.assertLess(models.index("gemini-4-hydrogen"), models.index("claude-sonnet-5-5"), f"{repo_vis}/{role}")
+
+    def test_pro_hands_roles_use_hydrogen_on_private_repo(self) -> None:
+        plan_states = self._plan_states(make_accounts_payload(claude_ok=False))
+        self._assert_hydrogen_hands(plan_states, "private")
+
+    def test_pro_hands_roles_use_hydrogen_when_opencode_go_503(self) -> None:
+        accounts = make_accounts_payload(
+            claude_ok=False,
+            opencode_status="error",
+            opencode_error="HTTP 503 Service Unavailable",
+        )
+        plan_states = self._plan_states(accounts)
+        self.assertFalse(plan_states["OpenCode Go"]["available"])
+        self._assert_hydrogen_hands(plan_states, "public")
+
+    def test_frontier_roles_keep_neon_and_no_hydrogen(self) -> None:
+        plan_states = self._plan_states(make_accounts_payload(claude_ok=False))
+        cases = [
+            ("brain", "coding"),
+            ("brain", "Conductor"),
+            ("brain", "research"),
+            ("brain", "design"),
+            ("pro", "Conductor"),
+            ("pro", "research"),
+            ("pro", "design"),
+        ]
+        for profile, role in cases:
+            candidates, _ = probe.resolve_candidates(
+                self.models_cfg, plan_states, profile, role, "private", active_cooldowns={}
+            )
+            self.assertTrue(candidates, f"{profile}/{role}")
+            self.assertIn(
+                (candidates[0]["plan"], candidates[0]["model"]),
+                (("Antigravity", "claude-opus-5-5"), ("Antigravity", "gemini-4-neon")),
+                f"{profile}/{role}",
+            )
+            models = [c["model"] for c in candidates]
+            self.assertIn("gemini-4-neon", models, f"{profile}/{role}")
+            self.assertNotIn("gemini-4-hydrogen", models, f"{profile}/{role}")
+        brain_coding, _ = probe.resolve_candidates(
+            self.models_cfg, plan_states, "brain", "coding", "private", active_cooldowns={}
+        )
+        self.assertEqual((brain_coding[0]["plan"], brain_coding[0]["model"]), ("Antigravity", "gemini-4-neon"))
+
+    def test_cli_transient_outage_warns_wait_and_retry_json_and_text(self) -> None:
+        accounts = make_accounts_payload(
+            claude_ok=False,
+            opencode_status="error",
+            opencode_error="HTTP 503 Service Unavailable",
+        )
+        for argv, as_json in (
+            (["--profile", "lite", "--task-nature", "implement", "--repo", "public", "--json"], True),
+            (["--profile", "lite", "--task-nature", "implement", "--repo", "public"], False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"FLEET_STATE_DIR": tmp}),
+                    mock.patch.object(probe, "resolve_orca", return_value="orca-ide"),
+                    mock.patch.object(
+                        probe,
+                        "run_orca_json",
+                        side_effect=[(MOCK_INSTALLED, None), (accounts, None)],
+                    ),
+                    redirect_stdout(buf),
+                ):
+                    rc = probe.main(argv)
+            self.assertEqual(rc, 1)
+            out = buf.getvalue()
+            if as_json:
+                data = json.loads(out)
+                self.assertEqual(data["candidates"], [])
+                warnings = " ".join(data["routing_warnings"])
+            else:
+                warnings = out
+                self.assertIn("note:", out)
+            for needle in ("503", "wait-and-retry", "gemini-4-hydrogen", "gemini-4-neon"):
+                self.assertIn(needle, warnings)
+
+    def test_models_policy_constraints_include_outage_and_hydrogen_rules(self) -> None:
+        constraints = " ".join(self.models_cfg.get("constraints") or [])
+        self.assertIn("503", constraints)
+        self.assertIn("wait-and-retry", constraints)
+        self.assertIn("gemini-4-hydrogen", constraints)
+        self.assertIn("gemini-4-neon", constraints)
 
 
 class WeeklyReserveTests(unittest.TestCase):

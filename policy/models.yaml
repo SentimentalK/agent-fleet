@@ -60,6 +60,8 @@ constraints:
   - "Cognitive tier (--cognitive-tier brain|hands or --task-nature) is orthogonal to visibility: when --profile is omitted, profile_matrix picks public x hands -> lite, private x hands -> pro, any x brain -> brain."
   - "Profile 'brain' is pro-tier only and never falls back to lite; zero frontier candidates fails closed (exit 1)."
   - "When weekly reset is >24h away, pro-tier weekly buckets reserve 20% headroom (80% cap) for Chief Of Staff / Home Chat, releasing within <=24h of reset; hitting the reserve buffer queues work rather than degrading brain to hands."
+  - "On upstream 5xx/503/timeout/transient outages (e.g., OpenCode Go 503), default to wait-and-retry; never silently escalate a Hands/lite task to expensive pro/brain models. Only genuinely time-critical/irreversible-loss tasks may bypass waiting, and ONLY after asking the owner first."
+  - "On the Antigravity/Google pool, reserve gemini-4-neon for Brain/Conductor/Design/Research/High-risk Review; routine Hands/Worker roles (编码、测试、脚本, 独立 Review, 自主 Worker, 采集) MUST use cheap gemini-4-hydrogen (fallback gemini-4-carbon), never gemini-4-neon."
 
 plans:
   Antigravity:
@@ -181,7 +183,8 @@ profiles:
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
       "编码、测试、脚本":
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
-        - "Antigravity / gemini-4-neon"
+        - "Antigravity / gemini-4-hydrogen"
+        - "Antigravity / gemini-4-carbon"
         - "Antigravity / claude-sonnet-5-5"
         - "Claude / claude-haiku-5-5"
       "看图":
@@ -197,16 +200,16 @@ profiles:
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
       "独立 Review":
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
-        - "Antigravity / gemini-4-neon"
-        - "Claude / claude-sonnet-5-5"
+        - "Antigravity / gemini-4-hydrogen"
+        - "Antigravity / gemini-4-carbon"
         - "Antigravity / claude-sonnet-5-5"
-        - "Claude / claude-opus-5-5"
+        - "Claude / claude-sonnet-5-5"
       "自主 Worker":
-        - "Claude / claude-sonnet-5-5"
-        - "Antigravity / claude-sonnet-5-5"
-        - "Antigravity / gemini-4-neon"
-        - "Claude / claude-opus-5-5"
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
+        - "Antigravity / gemini-4-hydrogen"
+        - "Antigravity / gemini-4-carbon"
+        - "Antigravity / claude-sonnet-5-5"
+        - "Claude / claude-sonnet-5-5"
       "调研":
         - "Claude / claude-opus-5-5"
         - "Antigravity / claude-opus-5-5"
@@ -218,7 +221,7 @@ profiles:
       "采集":
         - "OpenCode Go / opencode-go/deepseek-v4.1-flash"
         - "Antigravity / gemini-4-hydrogen"
-        - "Antigravity / gemini-4-neon"
+        - "Antigravity / gemini-4-carbon"
         - "Claude / claude-haiku-5-5"
 
   lite:

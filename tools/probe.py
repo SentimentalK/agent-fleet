@@ -939,6 +939,33 @@ def resolve_candidates(
     return candidates, skipped
 
 
+_TRANSIENT_UPSTREAM_SIGNALS = (
+    "503",
+    "502",
+    "504",
+    "500",
+    "timeout",
+    "timed out",
+    "temporarily unavailable",
+    "cooldown",
+    "429",
+)
+
+TRANSIENT_UPSTREAM_WARNING = (
+    "upstream transient outage detected (503/timeout/cooldown): default to wait-and-retry; "
+    "do NOT silently escalate to higher-tier/expensive pro/brain models. If genuinely urgent, "
+    "ask the owner first; for Antigravity hands workers use gemini-4-hydrogen, never gemini-4-neon."
+)
+
+
+def has_transient_upstream_skip(skipped: List[Dict[str, Any]]) -> bool:
+    for item in skipped:
+        text = f"{item.get('reason', '')} {item.get('entry', '')}".lower()
+        if any(signal in text for signal in _TRANSIENT_UPSTREAM_SIGNALS):
+            return True
+    return False
+
+
 def _run_quick(cmd: List[str], timeout: int = DEFAULT_SUBPROCESS_TIMEOUT, discard_stdout: bool = False) -> Tuple[int, str, str]:
     try:
         proc = subprocess.run(
@@ -1452,6 +1479,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        if not candidates and has_transient_upstream_skip(skipped):
+            ctx["warnings"].append(TRANSIENT_UPSTREAM_WARNING)
 
         payload = {
             "profile": ctx["profile"],
