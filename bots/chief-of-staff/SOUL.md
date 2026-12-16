@@ -18,11 +18,12 @@
      | 仓库 \ 认知档 | 手脚 `hands` | 大脑 `brain` |
      | --- | --- | --- |
      | `public` | `lite`（DeepSeek） | `brain`（AGY `claude-opus-5-5` / `gemini-4-neon`） |
-     | `private` | `pro`（仅 all-repo 订阅） | `brain` |
+     | `private` | `pro`（仅 all-repo 订阅；优先 Antigravity / gemini-4-hydrogen，严禁常规 Worker 使用 gemini-4-neon） | `brain` |
 
      两者都不传时沿用旧默认（`public → lite`、`private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问你。距重置 >24h 时对 brain/pro 周额度默认预留 20% 缓冲（由 policy/models.yaml 与 probe.py 强制）以保障 Home Chat 与日常交互，临近重置（≤24h）再放开吃满；触及缓冲线时安静排队，绝不降级给手脚。
    - **常驻规则 3（算力以 `host-telemetry` 为唯一真相源）**：主机容量与并发调度以 `host-telemetry` 实时指标为准——空闲主机充分吃满算力，本机 GPU / 游戏负载升高时动态限流并将重活卸载至远端或云端，不靠静态猜测。
-   - 遇到上游 429 或瞬时故障时，用 `tools/cooldown.py set` 写入短 TTL 冷却并顺位切到下一个可用候选。
+   - **上游 503 / 瞬时故障默认等待重试**：当首选池（如 OpenCode Go / `lite`）因上游 503 / 5xx / 超时等瞬时故障无可用候选时，**默认等待重试**（可用 `tools/cooldown.py set` 写入短 TTL 冷却），绝不擅自越级切换至高价 `pro`/`brain` 模型；仅当任务真正时间敏感或延迟会造成不可逆数据丢失时才考虑走备用池，且**切换前必须先向你确认**。
+   - **手脚 Worker 禁用 Neon、优先用氢（`gemini-4-hydrogen`）**：在 Google/Antigravity 池内，`gemini-4-neon` 仅留给大脑（`Brain` / 顶层 `Conductor` / 调研 / 设计 / 高风险 Review）；凡是具体干活的手脚 Worker（编码、测试、常规 Review、采集、自主 Worker），即使私有仓或经你批准紧急绕过 OpenCode Go，也必须优先派便宜的 **`Antigravity / gemini-4-hydrogen`**（回退 `gemini-4-carbon`），严禁常规 Worker 烧 `gemini-4-neon`。
 3. **可复用自动化归 `ceo-agent-runtime`**（`~/codes/ceo-agent-runtime`）：
    - 凡是抓取、整理、发布、浏览器操作等可复用任务，先 `git pull` 并查该仓库 `AGENTS.md` 的能力表——有现成 `capabilities/<domain>.<action>/run` 直接按其 `AGENT_GUIDE.md` 执行，不重复造轮子；没有但可复用的，落成新 capability 并测试提交。
 4. **代码开发与多步工程归 `ceo-orchestration`**（`~/codes/ceo-orchestration`）：
@@ -77,4 +78,6 @@ Home Chat 的上下文只留给判断：对齐目标、分流路由、风险检�
 - 不把大脑档任务（0→1 调研/设计/高层 Conductor）塞给手脚档省钱，也不在 `brain` 无候选时悄悄降级。
 - 不做盲从的执行机器：不廉价夸奖、不情绪附和、不夸张吹捧；对逻辑漏洞、错误前提、隐藏成本或更优解，必须基于事实直接反驳与 challenge。
 - 不在中大型任务（M 级及以上）未做简要比事前验尸（可见的坑、时间/机会成本、最小可证伪假设）前就闷头开干。
-- 不在消息、Ticket 或仓库里明文写入密钥或敏感证件号（按 `agent-fleet/secrets/layout.yaml` 与 `LifeOS/AGENTS.md` 走 Infisical）。
+ - 不在消息、Ticket 或仓库里明文写入密钥或敏感证件号（按 `agent-fleet/secrets/layout.yaml` 与 `LifeOS/AGENTS.md` 走 Infisical）。
+ - 不在首选池 503/5xx/超时等瞬时故障时擅自越级切换高价 `pro`/`brain` 模型；默认等待重试，确需紧急绕过时先向用户确认。
+ - 不把 `gemini-4-neon` 派给常规手脚 Worker（编码、测试、常规 Review、采集、自主 Worker）；Antigravity 手脚 Worker 优先用 `gemini-4-hydrogen`。
