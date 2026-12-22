@@ -6,10 +6,13 @@ Usage:
   probe.py [--profile <pro|lite|brain>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private> | --repo-path <path>] [--json]
   probe.py --compute [--json]
 
-Privacy routing: --repo-path derives visibility from the git origin via `gh`
-(fail-closed to private when unverifiable). Private repos block public_only
-plans unless explicitly exempted in policy/repos.local.yaml (see
-policy/repos.example.yaml).
+Privacy routing (opt-out default-allow): --repo-path derives visibility from
+the git origin via `gh` (unverifiable visibility defaults to private). Ordinary
+private code repos default to allowing public_only plans (e.g. OpenCode Go /
+DeepSeek) for hands tasks; repos marked confidential in policy/repos.local.yaml
+(`confidential: true` or `allow_public_models: false`) or matching
+`confidential_patterns` stay strictly blocked from public_only (fail-closed).
+See policy/repos.example.yaml.
 
 Reads minimal static policies from policy/models.yaml and policy/compute.yaml,
 probes live host state (Orca installed agents, account quotas & Antigravity
@@ -20,6 +23,7 @@ returns deterministic ranked dispatch candidates.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import http.client
 import json
 import math
@@ -48,6 +52,7 @@ import cooldown as cooldown_mod  # noqa: E402
 DEFAULT_MODELS_POLICY = REPO_ROOT / "policy" / "models.yaml"
 DEFAULT_COMPUTE_POLICY = REPO_ROOT / "policy" / "compute.yaml"
 DEFAULT_REPOS_POLICY = REPO_ROOT / "policy" / "repos.local.yaml"
+DEFAULT_CONFIDENTIAL_PATTERNS = ("*confidential*",)
 DEFAULT_THRESHOLD = 95
 DEFAULT_SUBPROCESS_TIMEOUT = 5
 MODEL_CATALOG_TIMEOUT = 1.5
@@ -1024,19 +1029,60 @@ def git_origin_slug(repo_path: Path, timeout: int = DEFAULT_SUBPROCESS_TIMEOUT) 
     return slug, ""
 
 
-def load_repo_registry(path: Optional[Path]) -> Dict[str, Any]:
-    """Load the local (gitignored) exemption registry; missing/invalid -> no exemptions."""
+def load_repo_policy(path: Optional[Path]) -> Dict[str, Any]:
+    """Load local repo registry + confidential patterns; missing/invalid -> empty."""
+    empty: Dict[str, Any] = {"repos": {}, "confidential_patterns": []}
     if path is None:
-        return {}
+        return empty
     policy_path = Path(path)
     if not policy_path.is_file():
-        return {}
+        return empty
     try:
         data = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
-        return {}
-    repos = data.get("repos") if isinstance(data, dict) else None
-    return repos if isinstance(repos, dict) else {}
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    repos = data.get("repos")
+    raw_patterns = data.get("confidential_patterns")
+    patterns = (
+        [str(p).strip().lower() for p in raw_patterns if isinstance(p, str) and p.strip()]
+        if isinstance(raw_patterns, list)
+        else []
+    )
+    return {
+        "repos": repos if isinstance(repos, dict) else {},
+        "confidential_patterns": patterns,
+    }
+
+
+def load_repo_registry(path: Optional[Path]) -> Dict[str, Any]:
+    """Load the local (gitignored) repo registry; missing/invalid -> no entries."""
+    return load_repo_policy(path)["repos"]
+
+
+def repo_matches_confidential_patterns(
+    patterns: List[str], repo_path: Path, slug: Optional[str]
+) -> Optional[str]:
+    """Return the first matching confidential glob, or None."""
+    targets = [repo_path.name]
+    if slug:
+        targets.extend([slug, slug.rsplit("/", 1)[-1]])
+    lowered = [t.strip().lower() for t in targets if t and t.strip()]
+    for pattern in patterns:
+        pat = pattern.strip().lower()
+        if not pat:
+            continue
+        for target in lowered:
+            if fnmatch.fnmatchcase(target, pat):
+                return pattern
+    return None
+
+
+def _entry_blocks_public_models(entry: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return entry.get("confidential") is True or entry.get("allow_public_models") is False
 
 
 def _normalize_repo_slug(value: str) -> str:
@@ -1143,7 +1189,9 @@ def resolve_repo_context(
 ) -> Dict[str, Any]:
     """Resolve routing tier, actual visibility, and audit provenance.
 
-    --repo-path is fail-closed: an unverifiable repo is treated as private.
+    Opt-out policy: ordinary private code repos default-allow public_only plans.
+    Repos marked confidential (registry flag or pattern match) stay blocked from
+    public_only (fail-closed). Unverifiable visibility is still reported private.
     """
     if repo_path is None:
         if explicit_repo:
@@ -1167,36 +1215,26 @@ def resolve_repo_context(
         raise ValueError(f"--repo-path is not a directory: {path}")
     path = path.resolve()
     slug, remote_detail = git_origin_slug(path)
-    entry = find_repo_entry(load_repo_registry(repos_policy or DEFAULT_REPOS_POLICY), path, slug)
+    policy = load_repo_policy(repos_policy or DEFAULT_REPOS_POLICY)
+    entry = find_repo_entry(policy["repos"], path, slug)
+    patterns = list(DEFAULT_CONFIDENTIAL_PATTERNS) + list(policy["confidential_patterns"])
+    pattern_hit = repo_matches_confidential_patterns(patterns, path, slug)
 
-    if entry is not None and entry.get("allow_public_models") is True:
-        visibility = str(entry.get("visibility") or "").strip().lower()
-        detail = str(entry.get("reason") or "local exemption")
-        if visibility not in ("public", "private"):
-            if slug:
-                gh_private, gh_detail = lookup_gh_visibility(slug, now=now)
-                visibility = "private" if gh_private is not False else "public"
-                detail = f"{detail}; {gh_detail}"
-            else:
-                visibility = "private"
-                detail = f"{detail}; {remote_detail or 'no GitHub origin remote'}"
-        return {
-            "repo": "private" if explicit_repo == "private" else "public",
-            "repo_visibility": visibility,
-            "visibility_source": "local_exemption",
-            "repo_path": str(path),
-            "visibility_detail": detail,
-        }
-
-    if slug is None:
+    entry_visibility = str(entry.get("visibility") or "").strip().lower() if isinstance(entry, dict) else ""
+    entry_reason = str(entry.get("reason") or "") if isinstance(entry, dict) else ""
+    if entry_visibility in ("public", "private"):
+        visibility = entry_visibility
+        source = "local_registry"
+        detail = entry_reason or "local registry entry"
+    elif slug is None:
         visibility = "private"
-        source = "fail_closed_unverified"
+        source = "unverified"
         detail = remote_detail or "no GitHub origin remote"
     else:
         gh_private, gh_detail = lookup_gh_visibility(slug, now=now)
         if gh_private is None:
             visibility = "private"
-            source = "fail_closed_unverified"
+            source = "unverified"
             detail = gh_detail
         else:
             visibility = "private" if gh_private else "public"
@@ -1209,10 +1247,55 @@ def resolve_repo_context(
             f"{visibility} ({source}: {detail})"
         )
 
+    if _entry_blocks_public_models(entry) or pattern_hit is not None:
+        reasons: List[str] = []
+        if _entry_blocks_public_models(entry):
+            reasons.append(entry_reason or "confidential registry entry")
+        if pattern_hit is not None:
+            reasons.append(f"matched confidential pattern '{pattern_hit}'")
+        if entry_reason and entry_reason not in reasons:
+            reasons.append(entry_reason)
+        if detail and detail not in reasons:
+            reasons.append(detail)
+        return {
+            "repo": "private",
+            "repo_visibility": visibility,
+            "visibility_source": "confidential_blocked",
+            "repo_path": str(path),
+            "visibility_detail": "; ".join(reasons) or "confidential repo blocked",
+        }
+
+    if entry is not None and entry.get("allow_public_models") is True:
+        return {
+            "repo": "private" if explicit_repo == "private" else "public",
+            "repo_visibility": visibility,
+            "visibility_source": "local_exemption",
+            "repo_path": str(path),
+            "visibility_detail": entry_reason or "local exemption",
+        }
+
+    if visibility == "public":
+        return {
+            "repo": explicit_repo or "public",
+            "repo_visibility": "public",
+            "visibility_source": source,
+            "repo_path": str(path),
+            "visibility_detail": detail,
+        }
+
+    if explicit_repo == "private":
+        return {
+            "repo": "private",
+            "repo_visibility": "private",
+            "visibility_source": "explicit_flag",
+            "repo_path": str(path),
+            "visibility_detail": detail,
+        }
+
     return {
-        "repo": explicit_repo or visibility,
-        "repo_visibility": visibility,
-        "visibility_source": source,
+        "repo": "public",
+        "repo_visibility": "private",
+        "visibility_source": "default_allow",
         "repo_path": str(path),
         "visibility_detail": detail,
     }
@@ -1386,7 +1469,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--task-nature", default=None, help="Task nature from policy task_natures (e.g. research, design, implement, gathering); implies cognitive tier and default role")
     ap.add_argument("--repo", choices=("public", "private"), default=None, help="Repo visibility flag (legacy; prefer --repo-path)")
     ap.add_argument("--repo-path", type=Path, default=None, help="Local repo path; derives visibility via git origin + gh, fail-closed to private")
-    ap.add_argument("--repos-policy", type=Path, default=None, help="Local exemption registry (default policy/repos.local.yaml)")
+    ap.add_argument("--repos-policy", type=Path, default=None, help="Local repo confidentiality registry (default policy/repos.local.yaml)")
     ap.add_argument("--threshold", type=int, default=None, help="Quota exhaustion threshold percent (default from policy)")
     ap.add_argument("--ignore-reserve", action="store_true", help="Bypass the weekly reserve buffer (full quota up to threshold)")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")

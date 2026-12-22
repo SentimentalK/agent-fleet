@@ -55,9 +55,9 @@ role_cognitive_tier:
 
 constraints:
   - "Public repositories (--repo public) default to profile 'lite' (OpenCode Go / opencode-go/deepseek-v4.1-flash) when --profile is omitted."
-  - "Private repositories (--repo private) default to profile 'pro' and MUST strictly filter to plans with allowed_repos: all (e.g. Antigravity, Claude)."
-  - "public_only plans (e.g. OpenCode Go / DeepSeek) are never eligible for private repositories."
-  - "Cognitive tier (--cognitive-tier brain|hands or --task-nature) is orthogonal to visibility: when --profile is omitted, profile_matrix picks public x hands -> lite, private x hands -> pro, any x brain -> brain."
+  - "Opt-out confidentiality policy (--repo-path): ordinary private code repos default-allow public_only plans (OpenCode Go / DeepSeek) for hands tasks; repos marked confidential: true or allow_public_models: false (or matching confidential_patterns) stay strictly blocked from public_only and route to pro (allowed_repos: all, e.g. Antigravity)."
+  - "Explicit legacy --repo private is a fail-closed override: it routes to profile 'pro' and strictly filters to plans with allowed_repos: all (e.g. Antigravity, Claude); public_only plans are never eligible."
+  - "Cognitive tier (--cognitive-tier brain|hands or --task-nature) is orthogonal to visibility: when --profile is omitted, profile_matrix picks public/default-allowed x hands -> lite, confidential-blocked x hands -> pro, any x brain -> brain."
   - "Profile 'brain' is pro-tier only and never falls back to lite; zero frontier candidates fails closed (exit 1)."
   - "When weekly reset is >24h away, pro-tier weekly buckets reserve 20% headroom (80% cap) for Chief Of Staff / Home Chat, releasing within <=24h of reset; hitting the reserve buffer queues work rather than degrading brain to hands."
   - "On upstream 5xx/503/timeout/transient outages (e.g., OpenCode Go 503), default to wait-and-retry; never silently escalate a Hands/lite task to expensive pro/brain models. Only genuinely time-critical/irreversible-loss tasks may bypass waiting, and ONLY after asking the owner first."
@@ -117,13 +117,13 @@ plans:
     account_key: opencodeGo
     tier: lite
     allowed_repos: public_only
-    purpose: "Low-cost coding, tests, scripts, independent review, and lite full-stack on public repositories only."
+    purpose: "Low-cost coding, tests, scripts, independent review, and lite full-stack on public repos and default-allowed ordinary private code repos."
     models:
       - id: opencode-go/deepseek-v4.1-flash
     notes:
       - "Invoke via omp only (not opencode CLI); restrict to opencode-go/deepseek-v4.1-flash."
       - "Verify output within 10 minutes of dispatch; pass /dev/null to stdin for headless omp -p."
-      - "Public repositories only; never dispatch on private repos."
+      - "Allowed on public repos and ordinary private code repos (opt-out policy); never dispatch on confidential/blocked repos."
 
   Cursor:
     agent: cursor
@@ -161,7 +161,7 @@ role_aliases:
 
 profiles:
   pro:
-    description: "Primary profile: prefers pro plans (Claude / Antigravity) for Conductor, Master, and private repos; allows lite for public coding, tests, and independent review."
+    description: "Primary profile: prefers pro plans (Claude / Antigravity) for Conductor, Master, and confidential/private repos; allows lite for public and default-allowed ordinary private coding, tests, and independent review."
     allowed_tiers:
       - pro
       - lite
@@ -225,7 +225,7 @@ profiles:
         - "Claude / claude-haiku-5-5"
 
   lite:
-    description: "Low-cost full-stack profile for public repositories: uses lite tier only."
+    description: "Low-cost full-stack profile for public and default-allowed ordinary private code repositories: uses lite tier only."
     allowed_tiers:
       - lite
     routing:

@@ -7,7 +7,7 @@ Public-safe personal AI control plane: bot definitions, minimal static model/com
 - **Static files hold ONLY minimal, slow-changing policies and templates.**
 - **Live state** (installed agents, active subscriptions, quotas, Antigravity buckets, 429 cooldowns, Instabox/Modal/Infisical/telemetry health) is **always calculated on the fly** via deterministic CLI scripts.
 - **Public-repo safe by default:** no usernames, private hostnames, Tailscale IPs, or secret values are tracked in git. Host-specific overrides live in gitignored `*.local.yaml` files (`policy/models.local.yaml`, `policy/compute.local.yaml`, `secrets/layout.local.yaml`) which are deep-merged automatically at runtime.
-- **Cost & privacy routing defaults:** when `--profile` is omitted, `--repo public` defaults to `lite` (`OpenCode Go / opencode-go/deepseek-v4.1-flash`) and `--repo private` defaults to `pro` (`allowed_repos: all`, e.g. `Antigravity`).
+- **Cost & privacy routing defaults (opt-out confidentiality):** when `--profile` is omitted, public repos and ordinary private code repos default to `lite` (`OpenCode Go / opencode-go/deepseek-v4.1-flash`) for `hands` tasks; repos marked confidential in gitignored `policy/repos.local.yaml` (`confidential: true` / `allow_public_models: false`) or matching `confidential_patterns` stay strictly blocked from `public_only` and route to `pro` (`allowed_repos: all`, e.g. `Antigravity`). Explicit legacy `--repo private` remains a fail-closed override.
 - **Runtime directory contract:** unpublished dev projects and orchestration scratch artifacts (specs, logs, caches, local run data) stay in the target repo's gitignored `.runtime/`, never in `$HOME` / `~/.local/state/`; published desktop apps or long-running services may live under `$HOME`, but each product owns exactly one single-root directory (OS-conventional, `<APP>_HOME`-overridable) and must not scatter across multiple dirs.
 - **Clean-context dispatch:** Home Chat stays high-level (alignment, routing, risk checks, final summaries) and asks the owner to start a fresh chat when it gets long. S-sized single-file/config tweaks go to one Worker; M+ multi-module or cross-repo work fans out to an independent project Conductor (per the target repo's `ceo-orchestration/roles/conductor.md`, with new top-level worktrees under the target repo when isolation helps) instead of micromanaging from Home Chat. Every dispatch carries **What** (business goal + success criteria), **Guardrails** (`.runtime/` scratch, zero secrets, visibility-based model tier), and **Oracle** (objective acceptance checks) — never low-level schema/function/implementation *How*.
 
@@ -41,6 +41,7 @@ agent-fleet/
 │   └── README.md                      # Build/run/env/API/storage docs
 ├── policy/
 │   ├── models.yaml                    # Static model plans, privacy constraints, and pro/lite/brain profiles with profile_matrix
+│   ├── repos.example.yaml             # Example gitignored repo confidentiality registry (opt-out default-allow + confidential blocks)
 │   ├── compute.yaml                   # Generic 4-environment compute + board publishing policy
 │   └── compute.local.example.yaml     # Example gitignored policy/compute.local.yaml override
 ├── secrets/
@@ -140,9 +141,17 @@ capability/cost selector. When `--profile` is omitted, the matrix picks the prof
 | repo \ tier | `hands` | `brain` |
 | --- | --- | --- |
 | `public` | `lite` | `brain` |
-| `private` | `pro` | `brain` |
+| ordinary `private` (`default_allow`) | `lite` | `brain` |
+| confidential `private` (`confidential_blocked`) | `pro` | `brain` |
 
-Precedence: explicit `--profile` > matrix > legacy repo default. Tier comes from `--cognitive-tier`, else
+Confidentiality is opt-out for ordinary code repos: `--repo-path` resolves actual
+visibility via `gh` and defaults ordinary private repos to `default_allow` (DeepSeek
+permitted for `hands`). Repos marked `confidential: true` or `allow_public_models: false`
+in `policy/repos.local.yaml` (or matching `confidential_patterns`, plus built-in
+`*confidential*`) resolve to `confidential_blocked` and strictly block `public_only`.
+
+Precedence: explicit `--profile` > matrix > legacy repo default. Legacy `--repo private` (without
+`--repo-path`) stays fail-closed (`pro`, `public_only` blocked). Tier comes from `--cognitive-tier`, else
 `--task-nature`, else a brain-native role. The `brain` profile is pro-tier only and never falls back to
 `lite`: with no frontier candidate the probe exits 1 (fails closed) rather than silently handing Brain work
 to Hands.

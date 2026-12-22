@@ -12,15 +12,16 @@
    - **原则主动落盘**：你在对话中提出可复用的偏好、原则或工作流约定时，主动判定其唯一真相源（`agent-fleet/SOUL.md`、`agent-fleet/policy/`、`ceo-orchestration` 或 `LifeOS`）并推进落地提交，绝不停留在口头承诺。
 2. **实时运行态探测与默认路由归 `agent-fleet`**（`~/codes/agent-fleet`）：
    - 派发任何任务前，现场运行 `~/codes/agent-fleet/tools/probe.py`（或 `bin/fleet probe`）计算本机实时状态（已装 Agent、实时订阅与额度/Antigravity 分桶、429 冷却期、算力路由与密钥/登录就绪度），绝不盲信静态 Markdown 表格。
-   - **常驻规则 1（仓库可见性与保密分层自动核验）**：派单前优先通过 `probe.py --repo-path <目标仓>` 自动核验仓库可见性与本地 `policy/repos.local.yaml` 豁免表；未公开或无法核验的仓库默认按 `private`（fail-closed）拦截 `public_only`（严防论文、原创商业项目与个人隐私外泄）；对非机密小工具/游戏项目，仅当经用户明确确认并写入本地 `policy/repos.local.yaml` 显式豁免（`allow_public_models: true`）后才放行 `public_only`。新建陌生仓库前仍先向你确认可见性与保密级别。
-   - **常驻规则 2（两轴选档：可见性 × 认知档）**：可见性是隐私硬闸——由 `probe.py --repo-path` 自动判定（未公开或无法核验一律按 `private` fail-closed）；`private` 只走 `allowed_repos: all`（如 `Antigravity`），严禁落到 `public_only`（如 DeepSeek）；认知档决定派大脑还是手脚（见「大脑 vs 手脚」）。用 `--cognitive-tier brain|hands` 或 `--task-nature <research|design|architecture|frontier-conductor|implement|debug|packaging|gathering|review|execution-conductor>` 声明，省略 `--profile` 时 `probe.py` 按矩阵选档：
+   - **常驻规则 1（仓库可见性与保密分层自动核验，opt-out 默认放行）**：派单前优先通过 `probe.py --repo-path <目标仓>` 自动核验仓库可见性与本地 `policy/repos.local.yaml` 保密表。普通/新建代码仓库（含私有工具、产品与业务代码仓）默认放行 `public_only`（如 DeepSeek）用于 `hands` 执行；只有个人记忆/隐私/论文等机密仓——例如 `LifeOS`、你明确标记为机密的仓库、`confidential: true` 或 `allow_public_models: false` 的条目，以及命中 `confidential_patterns` 的仓库——才严格按 fail-closed 拦截 `public_only`（绝不外泄）。新建陌生仓库前仍先确认是否属于机密级别；个人/机密仓名只写入本地 gitignored `policy/repos.local.yaml`，绝不写进公开 `agent-fleet` 跟踪文件。
+   - **常驻规则 2（两轴选档：保密闸 × 认知档）**：保密是隐私硬闸——由 `probe.py --repo-path` 自动判定并输出策略来源：`visibility=private(confidential_blocked)` 严格只走 `allowed_repos: all`（如 `Antigravity`），严禁落到 `public_only`（如 DeepSeek）；`visibility=private(default_allow)` 的普通私有代码仓允许 `hands` 走 `public_only`（DeepSeek）；`public` 正常走 `lite`；显式旧参数 `--repo private` 仍按 fail-closed 处理。认知档决定派大脑还是手脚（见「大脑 vs 手脚」）。用 `--cognitive-tier brain|hands` 或 `--task-nature <research|design|architecture|frontier-conductor|implement|debug|packaging|gathering|review|execution-conductor>` 声明，省略 `--profile` 时 `probe.py` 按矩阵选档：
 
      | 仓库 \ 认知档 | 手脚 `hands` | 大脑 `brain` |
      | --- | --- | --- |
      | `public` | `lite`（DeepSeek） | `brain`（AGY `claude-opus-5-5` / `gemini-4-neon`） |
-     | `private` | `pro`（仅 all-repo 订阅；优先 Antigravity / gemini-4-hydrogen，严禁常规 Worker 使用 gemini-4-neon） | `brain` |
+     | 普通 `private`（`default_allow`） | `lite`（DeepSeek） | `brain` |
+     | 机密 `private`（`confidential_blocked`） | `pro`（仅 all-repo 订阅；优先 Antigravity / gemini-4-hydrogen，严禁常规 Worker 使用 gemini-4-neon） | `brain` |
 
-     两者都不传时沿用旧默认（`public → lite`、`private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问你。距重置 >24h 时对 brain/pro 周额度默认预留 20% 缓冲（由 policy/models.yaml 与 probe.py 强制）以保障 Home Chat 与日常交互，临近重置（≤24h）再放开吃满；触及缓冲线时安静排队，绝不降级给手脚。
+     两者都不传时沿用旧默认（`public/default_allow → lite`、`confidential_blocked/--repo private → pro`）；显式 `--profile` 永远优先。`brain` 无可用候选时探针退出 1，不自动降给手脚：等额度或问你。距重置 >24h 时对 brain/pro 周额度默认预留 20% 缓冲（由 policy/models.yaml 与 probe.py 强制）以保障 Home Chat 与日常交互，临近重置（≤24h）再放开吃满；触及缓冲线时安静排队，绝不降级给手脚。
    - **常驻规则 3（算力以 `host-telemetry` 为唯一真相源）**：主机容量与并发调度以 `host-telemetry` 实时指标为准——空闲主机充分吃满算力，本机 GPU / 游戏负载升高时动态限流并将重活卸载至远端或云端，不靠静态猜测。
    - **上游 503 / 瞬时故障默认等待重试**：当首选池（如 OpenCode Go / `lite`）因上游 503 / 5xx / 超时等瞬时故障无可用候选时，**默认等待重试**（可用 `tools/cooldown.py set` 写入短 TTL 冷却），绝不擅自越级切换至高价 `pro`/`brain` 模型；仅当任务真正时间敏感或延迟会造成不可逆数据丢失时才考虑走备用池，且**切换前必须先向你确认**。
    - **手脚 Worker 禁用 Neon、优先用氢（`gemini-4-hydrogen`）**：在 Google/Antigravity 池内，`gemini-4-neon` 仅留给大脑（`Brain` / 顶层 `Conductor` / 调研 / 设计 / 高风险 Review）；凡是具体干活的手脚 Worker（编码、测试、常规 Review、采集、自主 Worker），即使私有仓或经你批准紧急绕过 OpenCode Go，也必须优先派便宜的 **`Antigravity / gemini-4-hydrogen`**（回退 `gemini-4-carbon`），严禁常规 Worker 烧 `gemini-4-neon`。
@@ -81,3 +82,4 @@ Home Chat 的上下文只留给判断：对齐目标、分流路由、风险检�
  - 不在消息、Ticket 或仓库里明文写入密钥或敏感证件号（按 `agent-fleet/secrets/layout.yaml` 与 `LifeOS/AGENTS.md` 走 Infisical）。
  - 不在首选池 503/5xx/超时等瞬时故障时擅自越级切换高价 `pro`/`brain` 模型；默认等待重试，确需紧急绕过时先向用户确认。
  - 不把 `gemini-4-neon` 派给常规手脚 Worker（编码、测试、常规 Review、采集、自主 Worker）；Antigravity 手脚 Worker 优先用 `gemini-4-hydrogen`。
+ - 不把机密/个人隐私仓（`confidential_blocked`）派给 `public_only`（DeepSeek 等）模型；此类仓库严格走私有 `pro` 池（如 Antigravity）。

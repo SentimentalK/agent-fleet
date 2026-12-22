@@ -1,8 +1,17 @@
 # Local repo confidentiality registry (EXAMPLE).
 #
-# Copy to policy/repos.local.yaml (gitignored) and list ONLY repos the owner has
-# explicitly classified as non-confidential. Everything else private stays
-# fail-closed: public_only plans (e.g. OpenCode Go / DeepSeek) are blocked.
+# Copy to policy/repos.local.yaml (gitignored).
+#
+# Opt-out confidentiality policy: ordinary private code repositories default to
+# allowing public_only plans (e.g. OpenCode Go / DeepSeek) for hands tasks.
+# Only repositories explicitly marked confidential stay strictly blocked from
+# public_only (fail-closed) and route to pro (allowed_repos: all).
+#
+# Block a repo with either:
+#   confidential: true
+#   allow_public_models: false
+# Optionally block families of repos with top-level `confidential_patterns`
+# (glob matched against the GitHub slug, repo name, and basename).
 #
 # Keys may be an "owner/repo" GitHub slug (matched against the git origin
 # remote) or an absolute local repo path. This file is an example; never put
@@ -10,5 +19,13 @@
 repos:
   "owner/example-game-tool":
     visibility: private
-    allow_public_models: true
-    reason: "Non-confidential game tool explicitly exempted by owner"
+    confidential: false
+    reason: "Ordinary private code repo (default-allowed; explicit record kept for audit)"
+  "owner/example-personal-memory":
+    visibility: private
+    confidential: true
+    allow_public_models: false
+    reason: "Personal memory / privacy repo; strictly blocked from public_only"
+
+confidential_patterns:
+  - "*personal-memory*"
