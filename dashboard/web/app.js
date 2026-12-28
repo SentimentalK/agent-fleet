@@ -25,12 +25,18 @@ const state = {
   view: "board",
   tab: "board",
   config: null,
+  configSignature: "",
   board: null,
   boardLoaded: false,
+  boardSignature: "",
   radarWeeks: [],
   radarWeek: "latest",
   radar: null,
   radarLoading: false,
+  radarSignature: "",
+  radarKey: "",
+  radarWeeksSignature: "",
+  radarWeeksRenderSignature: null,
   filters: { host: null, project: "all", search: "", showCanceled: false },
   mobileStatus: "needs_you",
   mobileStatusExplicit: false,
@@ -40,6 +46,9 @@ const state = {
   item: null,
   itemError: null,
   itemLoading: false,
+  itemSignature: "",
+  itemRefreshError: "",
+  itemRequestSeq: 0,
   itemHost: "",
   itemNumber: 0,
   timelineFilter: "all",
@@ -47,6 +56,9 @@ const state = {
   gallery: [],
   lightboxIndex: 0,
   refreshTimer: null,
+  lastGoodAt: null,
+  lastRefreshError: "",
+  refreshing: false,
 };
 
 let mobileStatusPinned = false;
@@ -181,15 +193,100 @@ function toast(message) {
   }, 5000);
 }
 
+/* ---------- silent background refresh (SWR) ---------- */
+
+/* Server clock/age fields change on every request even when the underlying
+   snapshot did not change. Ignore them when deciding whether to re-render. */
+const VOLATILE_SIGNATURE_KEYS = new Set(["generated_at_utc", "age_seconds"]);
+
+function signatureOf(payload) {
+  return JSON.stringify(payload, (key, value) =>
+    VOLATILE_SIGNATURE_KEYS.has(key) ? undefined : value,
+  );
+}
+
+function fmtClock(ms) {
+  const date = new Date(ms);
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return hours + ":" + minutes;
+}
+
+function updateRefreshIndicator() {
+  const node = document.getElementById("refresh-status");
+  if (!node) return;
+  if (!state.lastGoodAt) {
+    node.hidden = true;
+    node.textContent = "";
+    node.title = "";
+    node.classList.remove("is-stale");
+    return;
+  }
+  node.hidden = false;
+  const clock = fmtClock(state.lastGoodAt);
+  if (state.lastRefreshError) {
+    node.textContent = "Stale · updated " + clock;
+    node.title = "Background refresh failed: " + state.lastRefreshError;
+    node.classList.add("is-stale");
+  } else {
+    node.textContent = "Updated " + clock;
+    node.title = "Last successful refresh";
+    node.classList.remove("is-stale");
+  }
+}
+
+function markRefreshSuccess() {
+  state.lastGoodAt = Date.now();
+  state.lastRefreshError = "";
+  updateRefreshIndicator();
+}
+
+function markRefreshFailure(err) {
+  state.lastRefreshError = err && err.message ? err.message : String(err || "request failed");
+  updateRefreshIndicator();
+}
+
+function resetRefreshIndicator() {
+  state.lastGoodAt = null;
+  state.lastRefreshError = "";
+  updateRefreshIndicator();
+}
+
+function isRefreshHidden() {
+  return document.hidden === true || document.visibilityState === "hidden";
+}
+
+function captureBoardScroll() {
+  const columnScroll = {};
+  document.querySelectorAll(".column[data-status]").forEach((column) => {
+    const body = column.querySelector(".column-body");
+    if (body) columnScroll[column.dataset.status] = body.scrollTop;
+  });
+  return { scrollY: window.scrollY || 0, columnScroll };
+}
+
+function restoreBoardScroll(snapshot) {
+  if (!snapshot) return;
+  document.querySelectorAll(".column[data-status]").forEach((column) => {
+    const body = column.querySelector(".column-body");
+    const top = snapshot.columnScroll[column.dataset.status];
+    if (body && typeof top === "number") body.scrollTop = top;
+  });
+  if (typeof snapshot.scrollY === "number") window.scrollTo(0, snapshot.scrollY);
+}
+
 /* ---------- data ---------- */
 
-async function loadConfig() {
-  state.config = await fetchJSON("/api/config");
-  const title = state.config.site_title || "Fleet Board";
+function applyConfig(cfg) {
+  const sig = signatureOf(cfg);
+  if (state.config && state.configSignature === sig) return false;
+  state.config = cfg;
+  state.configSignature = sig;
+  const title = cfg.site_title || "Fleet Board";
   document.title = title;
   document.getElementById("site-title").textContent = title;
   const link = document.getElementById("grafana-link");
-  const grafana = isSafeHttpUrl(state.config.grafana_url);
+  const grafana = isSafeHttpUrl(cfg.grafana_url);
   if (grafana) {
     link.href = grafana;
     link.hidden = false;
@@ -197,66 +294,156 @@ async function loadConfig() {
     link.hidden = true;
   }
   const signout = document.getElementById("signout");
-  if (signout) signout.hidden = !state.config.ui_auth_enabled;
+  if (signout) signout.hidden = !cfg.ui_auth_enabled;
+  return true;
+}
+
+async function loadConfig() {
+  const cfg = await fetchJSON("/api/config");
+  applyConfig(cfg);
+  return cfg;
 }
 
 async function loadBoard() {
-  state.board = await fetchJSON("/api/board");
+  const payload = await fetchJSON("/api/board");
+  state.board = payload;
   state.boardLoaded = true;
+  state.boardSignature = signatureOf(payload);
+  return payload;
+}
+
+function applyBoardPayload(payload) {
+  const sig = signatureOf(payload);
+  if (state.boardLoaded && sig === state.boardSignature) {
+    state.board = payload;
+    return false;
+  }
+  const onBoard = state.view === "board";
+  const snapshot = onBoard && state.boardLoaded ? captureBoardScroll() : null;
+  state.board = payload;
+  state.boardLoaded = true;
+  state.boardSignature = sig;
+  if (onBoard) {
+    renderBoard();
+    restoreBoardScroll(snapshot);
+  }
+  return true;
 }
 
 async function loadRadarWeeks() {
   const payload = await fetchJSON("/api/radar/weeks");
-  state.radarWeeks = Array.isArray(payload.weeks) ? payload.weeks : [];
+  const weeks = Array.isArray(payload.weeks) ? payload.weeks : [];
+  const sig = signatureOf(weeks);
+  if (sig !== state.radarWeeksSignature) {
+    state.radarWeeks = weeks;
+    state.radarWeeksSignature = sig;
+  }
   if (!state.radarWeeks.length) {
-    state.radar = null;
+    if (state.radar) {
+      state.radar = null;
+      state.radarSignature = "";
+      state.radarKey = "";
+    }
     state.radarWeek = "latest";
     return;
   }
   const requested = state.radarWeek;
-  if (requested !== "latest" && state.radarWeeks.some((w) => w.week === requested)) {
-    return;
+  if (requested !== "latest" && !state.radarWeeks.some((w) => w.week === requested)) {
+    state.radarWeek = "latest";
   }
-  state.radarWeek = "latest";
 }
 
-async function loadRadar(week) {
+async function loadRadar(week, options) {
+  const opts = options || {};
   const requested = week || state.radarWeek || "latest";
   const wantsLatest = requested === "latest";
-  state.radarLoading = true;
-  renderRadar();
+  const hadRadar = Boolean(state.radar);
+  if (!hadRadar) {
+    state.radarLoading = true;
+    renderRadar();
+  }
+  let rendered = false;
   try {
-    state.radar = await fetchJSON("/api/radar/" + encodeURIComponent(requested));
-    state.radarWeek = wantsLatest ? "latest" : requested;
-  } catch (err) {
-    if (String(err.message).indexOf("HTTP 404") === 0) {
-      state.radar = null;
-    } else {
-      toast("Radar load failed: " + err.message);
+    const payload = await fetchJSON("/api/radar/" + encodeURIComponent(requested));
+    const sig = signatureOf(payload);
+    if (hadRadar && sig === state.radarSignature && state.radarKey === requested) {
+      state.radarWeek = wantsLatest ? "latest" : requested;
+      markRefreshSuccess();
+      return true;
     }
-  } finally {
-    state.radarLoading = false;
+    const scrollY = hadRadar ? window.scrollY || 0 : null;
+    state.radar = payload;
+    state.radarSignature = sig;
+    state.radarKey = requested;
+    state.radarWeek = wantsLatest ? "latest" : requested;
     renderRadarWeeks();
     renderRadar();
+    rendered = true;
+    if (scrollY !== null) window.scrollTo(0, scrollY);
+    markRefreshSuccess();
+    return true;
+  } catch (err) {
+    if (String(err.message).indexOf("HTTP 404") === 0) {
+      const scrollY = hadRadar ? window.scrollY || 0 : null;
+      state.radar = null;
+      state.radarSignature = "";
+      state.radarKey = "";
+      state.radarWeek = "latest";
+      renderRadarWeeks();
+      renderRadar();
+      rendered = true;
+      if (scrollY !== null) window.scrollTo(0, scrollY);
+      markRefreshSuccess();
+      return true;
+    }
+    if (hadRadar) {
+      markRefreshFailure(err);
+      if (!opts.background) toast("Radar load failed: " + err.message);
+    } else {
+      markRefreshFailure(err);
+      toast("Radar load failed: " + err.message);
+    }
+    return false;
+  } finally {
+    state.radarLoading = false;
+    if (!hadRadar && !rendered) {
+      renderRadarWeeks();
+      renderRadar();
+    }
   }
 }
 
 async function refresh() {
+  if (state.refreshing) return;
+  if (state.view === "item" && state.itemLoading) return;
+  state.refreshing = true;
   try {
     if (state.view === "item") {
       await loadItem(state.itemHost, state.itemNumber);
       return;
     }
-    await Promise.all([loadConfig(), loadBoard()]);
+    const [configPayload, boardPayload] = await Promise.all([
+      fetchJSON("/api/config"),
+      fetchJSON("/api/board"),
+    ]);
+    applyConfig(configPayload);
+    applyBoardPayload(boardPayload);
     if (state.tab === "radar") {
       await loadRadarWeeks();
-      await loadRadar(state.radarWeek);
+      renderRadarWeeks();
+      const radarOK = await loadRadar(state.radarWeek, { background: true });
+      if (!radarOK) return;
     }
-    renderBoard();
-    renderRadarWeeks();
-    if (state.tab === "radar") renderRadar();
+    markRefreshSuccess();
   } catch (err) {
+    if (state.boardLoaded || state.radar) {
+      markRefreshFailure(err);
+      return;
+    }
+    markRefreshFailure(err);
     toast("Refresh failed: " + err.message);
+  } finally {
+    state.refreshing = false;
   }
 }
 
@@ -609,6 +796,54 @@ function backToBoard() {
   showBoardView();
 }
 
+function itemMatchesRoute(host, number) {
+  return Boolean(
+    state.item &&
+      state.item.item &&
+      state.item.item.host_id === host &&
+      Number(state.item.item.number) === number &&
+      !state.itemError,
+  );
+}
+
+function captureItemViewState() {
+  const openDetails = [];
+  document.querySelectorAll("details").forEach((details) => {
+    if (!details.open) return;
+    const summary = details.firstChild;
+    if (summary) openDetails.push(summary.textContent || "");
+  });
+  const lightbox = document.getElementById("lightbox");
+  return {
+    scrollY: window.scrollY || 0,
+    openDetails,
+    lightboxOpen: Boolean(lightbox && !lightbox.hidden),
+    lightboxSha: state.gallery[state.lightboxIndex] ? state.gallery[state.lightboxIndex].sha256 : "",
+  };
+}
+
+function restoreItemViewState(snapshot) {
+  if (!snapshot) return;
+  if (snapshot.openDetails.length) {
+    document.querySelectorAll("details").forEach((details) => {
+      const summary = details.firstChild;
+      if (summary && snapshot.openDetails.indexOf(summary.textContent || "") >= 0) {
+        details.open = true;
+      }
+    });
+  }
+  if (snapshot.lightboxOpen) {
+    if (!state.gallery.length) {
+      closeLightbox();
+    } else {
+      let index = state.gallery.findIndex((ref) => ref.sha256 === snapshot.lightboxSha);
+      if (index < 0) index = Math.min(state.lightboxIndex, state.gallery.length - 1);
+      openLightbox(index);
+    }
+  }
+  if (typeof snapshot.scrollY === "number") window.scrollTo(0, snapshot.scrollY);
+}
+
 function showItemView(host, number) {
   state.view = "item";
   state.itemHost = host;
@@ -620,22 +855,52 @@ function showItemView(host, number) {
     btn.classList.remove("is-active");
     btn.removeAttribute("aria-current");
   });
-  loadItem(host, number);
+  return loadItem(host, number);
 }
 
 async function loadItem(host, number) {
-  state.itemLoading = true;
-  state.itemError = null;
-  state.item = null;
-  state.gallery = [];
-  renderItem();
+  const seq = ++state.itemRequestSeq;
+  const cached = itemMatchesRoute(host, number);
+  if (!cached) {
+    state.itemLoading = true;
+    state.itemError = null;
+    state.item = null;
+    state.itemSignature = "";
+    state.itemRefreshError = "";
+    state.gallery = [];
+    resetRefreshIndicator();
+    renderItem();
+  }
   try {
     if (!state.config) await loadConfig();
     const payload = await fetchJSON("/api/items/" + encodeURIComponent(host) + "/" + number);
+    if (seq !== state.itemRequestSeq) return;
+    const sig = signatureOf(payload);
+    if (cached && sig === state.itemSignature) {
+      state.itemRefreshError = "";
+      markRefreshSuccess();
+      return;
+    }
+    const snapshot = cached ? captureItemViewState() : null;
     state.item = payload;
+    state.itemError = null;
+    state.itemRefreshError = "";
+    state.itemSignature = sig;
     state.gallery = ((payload.detail && payload.detail.media) || []).filter((m) => m.available && m.sha256);
-    document.title = "#" + number + " · " + payload.item.title;
+    const item = payload.item || {};
+    document.title = "#" + (item.number !== undefined ? item.number : number) + " · " + (item.title || "");
+    if (snapshot) {
+      renderItem();
+      restoreItemViewState(snapshot);
+    }
+    markRefreshSuccess();
   } catch (err) {
+    if (seq !== state.itemRequestSeq) return;
+    if (cached) {
+      state.itemRefreshError = String(err.message);
+      markRefreshFailure(err);
+      return;
+    }
     if (String(err.message).indexOf("HTTP 404") === 0) {
       state.itemError = "not_found";
       document.title = "Item not found · Fleet Board";
@@ -643,9 +908,12 @@ async function loadItem(host, number) {
       state.itemError = String(err.message);
       toast("Item load failed: " + err.message);
     }
+    markRefreshFailure(err);
   } finally {
-    state.itemLoading = false;
-    renderItem();
+    if (seq === state.itemRequestSeq && !cached) {
+      state.itemLoading = false;
+      renderItem();
+    }
   }
 }
 
@@ -1220,6 +1488,9 @@ function stepLightbox(delta) {
 
 function renderRadarWeeks() {
   const select = document.getElementById("radar-week");
+  const sig = signatureOf({ weeks: state.radarWeeks, week: state.radarWeek });
+  if (select.firstChild && sig === state.radarWeeksRenderSignature) return;
+  state.radarWeeksRenderSignature = sig;
   clear(select);
   if (!state.radarWeeks.length) {
     const option = document.createElement("option");
@@ -1708,15 +1979,22 @@ function setTab(tab, updateHash) {
         renderRadarWeeks();
         return loadRadar(state.radarWeek);
       })
-      .catch((err) => toast("Radar load failed: " + err.message));
+      .catch((err) => {
+        markRefreshFailure(err);
+        toast("Radar load failed: " + err.message);
+      });
     return;
   }
   if (!state.boardLoaded) {
     loadBoard()
       .then(() => {
+        markRefreshSuccess();
         if (!applyBoardStateFromStorage()) renderBoard();
       })
-      .catch((err) => toast("Board load failed: " + err.message));
+      .catch((err) => {
+        markRefreshFailure(err);
+        toast("Board load failed: " + err.message);
+      });
     return;
   }
   if (!applyBoardStateFromStorage()) renderBoard();
@@ -1836,7 +2114,8 @@ function bindEvents() {
 function scheduleRefresh() {
   window.clearInterval(state.refreshTimer);
   state.refreshTimer = window.setInterval(() => {
-    if (document.visibilityState === "visible") refresh();
+    if (isRefreshHidden()) return;
+    refresh();
   }, 60000);
 }
 
@@ -1846,12 +2125,13 @@ async function init() {
   try {
     await loadConfig();
     if (route.view === "item") {
-      showItemView(route.host, route.number);
+      await showItemView(route.host, route.number);
       scheduleRefresh();
       return;
     }
     await loadBoard();
     renderRadarWeeks();
+    markRefreshSuccess();
     const parsed = parseHash();
     if (parsed.tab === "radar") {
       const week = parsed.params.get("week");
@@ -1866,6 +2146,7 @@ async function init() {
       }
     }
   } catch (err) {
+    markRefreshFailure(err);
     toast("Initial load failed: " + err.message);
   }
   scheduleRefresh();
@@ -1876,5 +2157,14 @@ if (typeof document !== "undefined") {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { pickDefaultMobileStatus };
+  module.exports = {
+    pickDefaultMobileStatus,
+    signatureOf,
+    isRefreshHidden,
+    refresh,
+    loadItem,
+    showItemView,
+    init,
+    state,
+  };
 }
