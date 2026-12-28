@@ -905,4 +905,97 @@ test("item auto-refresh stays silent, preserves scroll/modal/state, and degrades
   assert.match(status.textContent, /^Stale · updated \d{2}:\d{2}$/);
   assert.equal(win.scrollY, 360);
   assert.equal(doc.getElementById("lightbox").hidden, false);
+
+  // Next successful background refresh clears the stale badge.
+  harness.routes["/api/items/" + HOST_ID + "/107"] = () => current;
+  await harness.app.refresh();
+  assert.equal(status.classList.contains("is-stale"), false);
+  assert.match(status.textContent, /^Updated \d{2}:\d{2}$/);
+  assert.equal(root.textContent.includes("Loading ticket…"), false);
+
+  // Manual refresh still reports failures to the user.
+  harness.routes["/api/items/" + HOST_ID + "/107"] = () => {
+    throw new Error("still down");
+  };
+  await harness.app.refresh({ userInitiated: true });
+  assert.equal(doc.getElementById("toast").hidden, false);
+  assert.match(doc.getElementById("toast").textContent, /Item load failed: still down/);
+});
+
+test("background retry after an initial error stays silent and replaces the error screen on success", async (t) => {
+  let deferred = null;
+  const routes = {
+    "/api/config": configPayload,
+    ["/api/items/" + HOST_ID + "/107"]: () =>
+      deferred
+        ? deferred.promise
+        : { __httpError: { status: 500, code: "store_error", message: "host down" } },
+  };
+  const harness = await createHarness({
+    pathname: "/item/" + HOST_ID + "/107",
+    routes,
+  });
+  t.after(() => harness.restore());
+  await harness.app.init();
+  const doc = harness.doc;
+  const root = doc.getElementById("item-root");
+  assert.match(root.textContent, /Unable to load item/);
+  doc.getElementById("toast").hidden = true;
+
+  deferred = {};
+  deferred.promise = new Promise((resolve) => {
+    deferred.resolve = resolve;
+  });
+  const retry = harness.app.refresh();
+  await settle();
+  assert.match(root.textContent, /Unable to load item/, "background retry keeps the existing error screen without a loading flash");
+  assert.equal(root.textContent.includes("Loading ticket…"), false);
+  assert.equal(doc.getElementById("toast").hidden, true);
+
+  deferred.resolve(itemPayload({ itemOverrides: { title: "Recovered ticket title" } }));
+  await retry;
+  deferred = null;
+  assert.match(root.textContent, /Recovered ticket title/);
+  assert.equal(root.textContent.includes("Loading ticket…"), false);
+  assert.equal(doc.getElementById("toast").hidden, true);
+  assert.equal(doc.getElementById("refresh-status").classList.contains("is-stale"), false);
+});
+
+test("leaving the item view cancels an in-flight background refresh and restores board context", async (t) => {
+  let itemDeferred = null;
+  const routes = {
+    "/api/config": configPayload,
+    "/api/board": boardPayload(),
+    ["/api/items/" + HOST_ID + "/107"]: () =>
+      itemDeferred ? itemDeferred.promise : itemPayload({ itemOverrides: { title: "Original ticket title" } }),
+  };
+  const harness = await createHarness({
+    pathname: "/item/" + HOST_ID + "/107",
+    routes,
+  });
+  t.after(() => harness.restore());
+  await harness.app.init();
+  const doc = harness.doc;
+
+  itemDeferred = {};
+  itemDeferred.promise = new Promise((resolve) => {
+    itemDeferred.resolve = resolve;
+  });
+  const pendingRefresh = harness.app.refresh();
+  await settle();
+
+  const backButton = doc.querySelectorAll("button").find((node) => node.textContent.includes("Back to Board"));
+  assert.ok(backButton, "back button rendered");
+  backButton.click();
+  await settle();
+  assert.equal(doc.getElementById("view-board").hidden, false);
+  assert.equal(doc.getElementById("view-item").hidden, true);
+  assert.equal(doc.title, "Fleet Board");
+  assert.match(doc.getElementById("host-summary").textContent, /Hosts Online/);
+
+  itemDeferred.resolve(itemPayload({ itemOverrides: { title: "Late changed title" } }));
+  await pendingRefresh;
+  assert.equal(doc.title, "Fleet Board", "late item response must not overwrite board title");
+  assert.match(doc.getElementById("host-summary").textContent, /Hosts Online/, "late item response must not overwrite board host summary");
+  assert.equal(doc.getElementById("view-board").hidden, false);
 });

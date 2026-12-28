@@ -219,6 +219,7 @@ function updateRefreshIndicator() {
     node.hidden = true;
     node.textContent = "";
     node.title = "";
+    node.setAttribute("aria-live", "off");
     node.classList.remove("is-stale");
     return;
   }
@@ -227,10 +228,12 @@ function updateRefreshIndicator() {
   if (state.lastRefreshError) {
     node.textContent = "Stale · updated " + clock;
     node.title = "Background refresh failed: " + state.lastRefreshError;
+    node.setAttribute("aria-live", "polite");
     node.classList.add("is-stale");
   } else {
     node.textContent = "Updated " + clock;
     node.title = "Last successful refresh";
+    node.setAttribute("aria-live", "off");
     node.classList.remove("is-stale");
   }
 }
@@ -254,6 +257,23 @@ function resetRefreshIndicator() {
 
 function isRefreshHidden() {
   return document.hidden === true || document.visibilityState === "hidden";
+}
+
+function captureOpenDetailKeys() {
+  const keys = [];
+  document.querySelectorAll("details[data-detail-key]").forEach((details) => {
+    if (details.open && details.dataset.detailKey) keys.push(details.dataset.detailKey);
+  });
+  return keys;
+}
+
+function restoreOpenDetailKeys(keys) {
+  if (!keys || !keys.length) return;
+  document.querySelectorAll("details[data-detail-key]").forEach((details) => {
+    if (details.dataset.detailKey && keys.indexOf(details.dataset.detailKey) >= 0) {
+      details.open = true;
+    }
+  });
 }
 
 function captureBoardScroll() {
@@ -355,10 +375,13 @@ async function loadRadarWeeks() {
 
 async function loadRadar(week, options) {
   const opts = options || {};
+  const background = opts.background === true;
+  const notifyError = opts.notifyError !== undefined ? opts.notifyError === true : !background;
   const requested = week || state.radarWeek || "latest";
   const wantsLatest = requested === "latest";
   const hadRadar = Boolean(state.radar);
-  if (!hadRadar) {
+  const cold = !hadRadar && !background;
+  if (cold) {
     state.radarLoading = true;
     renderRadar();
   }
@@ -372,14 +395,18 @@ async function loadRadar(week, options) {
       return true;
     }
     const scrollY = hadRadar ? window.scrollY || 0 : null;
+    const openDetails = hadRadar ? captureOpenDetailKeys() : [];
     state.radar = payload;
     state.radarSignature = sig;
     state.radarKey = requested;
     state.radarWeek = wantsLatest ? "latest" : requested;
     renderRadarWeeks();
     renderRadar();
+    if (hadRadar) {
+      restoreOpenDetailKeys(openDetails);
+      if (scrollY !== null) window.scrollTo(0, scrollY);
+    }
     rendered = true;
-    if (scrollY !== null) window.scrollTo(0, scrollY);
     markRefreshSuccess();
     return true;
   } catch (err) {
@@ -389,37 +416,40 @@ async function loadRadar(week, options) {
       state.radarSignature = "";
       state.radarKey = "";
       state.radarWeek = "latest";
-      renderRadarWeeks();
-      renderRadar();
       rendered = true;
-      if (scrollY !== null) window.scrollTo(0, scrollY);
+      if (hadRadar || cold) {
+        renderRadarWeeks();
+        renderRadar();
+        if (scrollY !== null) window.scrollTo(0, scrollY);
+      }
       markRefreshSuccess();
       return true;
     }
-    if (hadRadar) {
-      markRefreshFailure(err);
-      if (!opts.background) toast("Radar load failed: " + err.message);
-    } else {
-      markRefreshFailure(err);
-      toast("Radar load failed: " + err.message);
+    markRefreshFailure(err);
+    if (!background) {
+      state.radarWeeksRenderSignature = null;
+      renderRadarWeeks();
     }
+    if (notifyError) toast("Radar load failed: " + err.message);
     return false;
   } finally {
     state.radarLoading = false;
-    if (!hadRadar && !rendered) {
+    if (cold && !rendered) {
       renderRadarWeeks();
       renderRadar();
     }
   }
 }
 
-async function refresh() {
+async function refresh(options) {
   if (state.refreshing) return;
   if (state.view === "item" && state.itemLoading) return;
+  const opts = options || {};
+  const userInitiated = opts.userInitiated === true;
   state.refreshing = true;
   try {
     if (state.view === "item") {
-      await loadItem(state.itemHost, state.itemNumber);
+      await loadItem(state.itemHost, state.itemNumber, { background: true, notifyError: userInitiated });
       return;
     }
     const [configPayload, boardPayload] = await Promise.all([
@@ -431,17 +461,13 @@ async function refresh() {
     if (state.tab === "radar") {
       await loadRadarWeeks();
       renderRadarWeeks();
-      const radarOK = await loadRadar(state.radarWeek, { background: true });
+      const radarOK = await loadRadar(state.radarWeek, { background: true, notifyError: userInitiated });
       if (!radarOK) return;
     }
     markRefreshSuccess();
   } catch (err) {
-    if (state.boardLoaded || state.radar) {
-      markRefreshFailure(err);
-      return;
-    }
     markRefreshFailure(err);
-    toast("Refresh failed: " + err.message);
+    if (userInitiated) toast("Refresh failed: " + err.message);
   } finally {
     state.refreshing = false;
   }
@@ -807,16 +833,10 @@ function itemMatchesRoute(host, number) {
 }
 
 function captureItemViewState() {
-  const openDetails = [];
-  document.querySelectorAll("details").forEach((details) => {
-    if (!details.open) return;
-    const summary = details.firstChild;
-    if (summary) openDetails.push(summary.textContent || "");
-  });
   const lightbox = document.getElementById("lightbox");
   return {
     scrollY: window.scrollY || 0,
-    openDetails,
+    openDetails: captureOpenDetailKeys(),
     lightboxOpen: Boolean(lightbox && !lightbox.hidden),
     lightboxSha: state.gallery[state.lightboxIndex] ? state.gallery[state.lightboxIndex].sha256 : "",
   };
@@ -824,14 +844,7 @@ function captureItemViewState() {
 
 function restoreItemViewState(snapshot) {
   if (!snapshot) return;
-  if (snapshot.openDetails.length) {
-    document.querySelectorAll("details").forEach((details) => {
-      const summary = details.firstChild;
-      if (summary && snapshot.openDetails.indexOf(summary.textContent || "") >= 0) {
-        details.open = true;
-      }
-    });
-  }
+  restoreOpenDetailKeys(snapshot.openDetails);
   if (snapshot.lightboxOpen) {
     if (!state.gallery.length) {
       closeLightbox();
@@ -858,10 +871,14 @@ function showItemView(host, number) {
   return loadItem(host, number);
 }
 
-async function loadItem(host, number) {
+async function loadItem(host, number, options) {
+  const opts = options || {};
+  const background = opts.background === true;
+  const notifyError = opts.notifyError === true;
   const seq = ++state.itemRequestSeq;
   const cached = itemMatchesRoute(host, number);
-  if (!cached) {
+  const cold = !cached && !background;
+  if (cold) {
     state.itemLoading = true;
     state.itemError = null;
     state.item = null;
@@ -874,7 +891,7 @@ async function loadItem(host, number) {
   try {
     if (!state.config) await loadConfig();
     const payload = await fetchJSON("/api/items/" + encodeURIComponent(host) + "/" + number);
-    if (seq !== state.itemRequestSeq) return;
+    if (seq !== state.itemRequestSeq || state.view !== "item") return;
     const sig = signatureOf(payload);
     if (cached && sig === state.itemSignature) {
       state.itemRefreshError = "";
@@ -892,13 +909,16 @@ async function loadItem(host, number) {
     if (snapshot) {
       renderItem();
       restoreItemViewState(snapshot);
+    } else if (!cold) {
+      renderItem();
     }
     markRefreshSuccess();
   } catch (err) {
-    if (seq !== state.itemRequestSeq) return;
-    if (cached) {
+    if (seq !== state.itemRequestSeq || state.view !== "item") return;
+    if (cached || background) {
       state.itemRefreshError = String(err.message);
       markRefreshFailure(err);
+      if (notifyError) toast("Item load failed: " + err.message);
       return;
     }
     if (String(err.message).indexOf("HTTP 404") === 0) {
@@ -910,7 +930,7 @@ async function loadItem(host, number) {
     }
     markRefreshFailure(err);
   } finally {
-    if (seq === state.itemRequestSeq && !cached) {
+    if (seq === state.itemRequestSeq && cold) {
       state.itemLoading = false;
       renderItem();
     }
@@ -1335,14 +1355,15 @@ function renderWorkers(item, detail) {
     card.appendChild(h("p", "muted", "No live worker attached."));
   }
   const dispatches = (item.links || []).filter((link) => link.kind === "dispatch" && link.report_body);
-  for (const link of dispatches) {
+  dispatches.forEach((link, index) => {
     const details = document.createElement("details");
     details.className = "worker-report";
+    details.dataset.detailKey = "worker-report:" + index + ":" + (link.ref || link.title || "");
     details.appendChild(h("summary", "", link.report_subject || link.title || "Worker report"));
     details.appendChild(markdownNode(link.report_body, "md report-body-md"));
     if (link.settled_at) details.appendChild(h("p", "muted small", "Settled " + fmtLocal(link.settled_at)));
     card.appendChild(details);
-  }
+  });
   return card;
 }
 
@@ -1555,6 +1576,7 @@ function renderDecision() {
   if (decision.policy_diff_summary) {
     const details = document.createElement("details");
     details.className = "policy-diff";
+    details.dataset.detailKey = "radar-policy-diff";
     details.appendChild(h("summary", "", "Proposed policy diff"));
     details.appendChild(h("pre", "report-body", decision.policy_diff_summary));
     left.appendChild(details);
@@ -1957,9 +1979,17 @@ function applyBoardStateFromStorage() {
   return true;
 }
 
+function cancelItemLoad() {
+  if (state.view !== "item") return;
+  state.itemRequestSeq += 1;
+  state.itemLoading = false;
+}
+
 function setTab(tab, updateHash) {
+  cancelItemLoad();
   state.tab = tab === "radar" ? "radar" : "board";
   state.view = state.tab;
+  document.title = (state.config && state.config.site_title) || "Fleet Board";
   document.getElementById("view-item").hidden = true;
   document.getElementById("view-board").hidden = state.tab !== "board";
   document.getElementById("view-radar").hidden = state.tab !== "radar";
@@ -2008,6 +2038,7 @@ function selectTab(tab) {
 }
 
 function showBoardView() {
+  cancelItemLoad();
   state.view = "board";
   setTab("board", false);
 }
@@ -2056,7 +2087,7 @@ function bindEvents() {
     renderBoard();
     saveBoardState();
   });
-  document.getElementById("refresh").addEventListener("click", refresh);
+  document.getElementById("refresh").addEventListener("click", () => refresh({ userInitiated: true }));
   const signout = document.getElementById("signout");
   if (signout) {
     signout.addEventListener("click", async () => {
