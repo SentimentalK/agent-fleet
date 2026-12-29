@@ -1140,9 +1140,26 @@ test("styles.css keeps monochrome polar frame and mobile topbar layout", () => {
   assert.match(css, /\.button\.primary\s*\{[^}]*background:\s*var\(--ink\);/);
   assert.doesNotMatch(css, /\.login-page\s*\{[^}]*radial-gradient/);
 
+  const allRules = parseCssRules(css);
+  const lightRoot = allRules.find(
+    (rule) => rule.selector === ":root" && rule.declarations["--bg"] === "#fafafa",
+  );
+  assert.ok(lightRoot, "light :root token block present");
+  assert.equal(lightRoot.declarations["--green"], "#15803d");
+  assert.equal(lightRoot.declarations["--accent"], "#1d4ed8");
+  const darkRoot = allRules.find(
+    (rule) => rule.selector === ":root" && rule.declarations["--bg"] === "#09090b",
+  );
+  assert.ok(darkRoot, "dark :root token block present");
+  assert.equal(darkRoot.declarations["--green"], "#4ade80");
+  assert.equal(darkRoot.declarations["--accent"], "#60a5fa");
+
   const rules = mobileRules();
   assert.equal(mobileDecl(rules, ".topbar", "position"), "static");
   assert.equal(mobileDecl(rules, ".topbar", "box-shadow"), "none");
+  assert.equal(mobileDecl(rules, ".topbar", "display"), "flex");
+  assert.equal(mobileDecl(rules, ".topbar-status", "display"), "flex");
+  assert.equal(mobileDecl(rules, ".topbar-actions", "display"), "flex");
   assert.equal(mobileDecl(rules, "body.is-item-view .tabs", "display"), "none");
   assert.equal(mobileDecl(rules, ".column", "background"), "transparent");
   assert.equal(mobileDecl(rules, ".column", "border"), "0");
@@ -1154,6 +1171,49 @@ test("styles.css keeps monochrome polar frame and mobile topbar layout", () => {
   assert.equal(mobileDecl(rules, ".item-card", "border-radius"), "0");
   assert.equal(mobileDecl(rules, ".item-card", "box-shadow"), "none");
   assert.equal(mobileDecl(rules, ".timeline-card .event", "border-radius"), "0");
+});
+
+test("styles.css prevents radar and linked-pill long-token clipping", () => {
+  const css = readWebFile("styles.css");
+  const allRules = parseCssRules(css);
+  const wideRules = parseCssRules(
+    extractMediaBlocks(css, "@media (max-width: 1099px)").join("\n"),
+  );
+
+  assert.equal(
+    mobileDecl(wideRules, ".decision-card", "grid-template-columns"),
+    "minmax(0, 1fr)",
+  );
+  assert.equal(mobileDecl(wideRules, ".decision-card", "grid-template-columns").includes("minmax(0, 1fr)"), true);
+
+  for (const selector of [
+    ".decision-left",
+    ".rationale",
+    ".decision-right",
+    ".stack-line",
+    ".stack-value",
+    ".totals dd",
+    ".change-line",
+    ".source-list li",
+  ]) {
+    assert.equal(mobileDecl(allRules, selector, "min-width"), "0", selector + " needs min-width: 0");
+    assert.equal(mobileDecl(allRules, selector, "overflow-wrap"), "anywhere", selector + " must wrap long tokens");
+    assert.equal(mobileDecl(allRules, selector, "word-break"), "break-word", selector + " must break long words");
+  }
+
+  assert.equal(mobileDecl(allRules, ".policy-diff pre", "max-width"), "100%");
+  assert.equal(mobileDecl(allRules, ".policy-diff pre", "overflow-x"), "auto");
+  assert.equal(mobileDecl(allRules, ".policy-diff pre", "white-space"), "pre-wrap");
+  assert.equal(mobileDecl(allRules, ".policy-diff pre", "overflow-wrap"), "anywhere");
+
+  assert.equal(mobileDecl(allRules, ".linked-pills", "min-width"), "0");
+  assert.equal(mobileDecl(allRules, ".linked-pills", "max-width"), "100%");
+  assert.equal(mobileDecl(allRules, ".linked-pills .chip", "white-space"), "normal");
+  assert.equal(mobileDecl(allRules, ".linked-pills .chip", "overflow-wrap"), "anywhere");
+  assert.equal(mobileDecl(allRules, ".linked-pills .chip", "max-width"), "100%");
+  assert.equal(mobileDecl(allRules, ".card-projects .chip", "white-space"), "normal");
+  assert.equal(mobileDecl(allRules, ".card-projects .chip", "overflow-wrap"), "anywhere");
+  assert.equal(mobileDecl(allRules, ".card-projects .chip", "max-width"), "100%");
 });
 
 test("styles.css enforces zero-page-overflow guards", () => {
@@ -1178,10 +1238,25 @@ test("styles.css enforces zero-page-overflow guards", () => {
 test("styles.css enforces mobile typography floors and touch targets", () => {
   const rules = mobileRules();
 
-  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body", "font-size")) >= 16);
-  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body p", "font-size")) >= 16);
-  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body li", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body", "font-size")) >= 17);
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body p", "font-size")) >= 17);
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body li", "font-size")) >= 17);
   assert.ok(lengthPx(mobileDecl(rules, ".md", "font-size")) >= 16);
+  const mdIndex = rules.reduce(
+    (last, rule, index) =>
+      rule.selector === ".md" && rule.declarations["font-size"] ? index : last,
+    -1,
+  );
+  const deliveryIndex = rules.reduce(
+    (last, rule, index) =>
+      rule.selector === ".delivery-body" && rule.declarations["font-size"] ? index : last,
+    -1,
+  );
+  assert.ok(mdIndex >= 0, ".md mobile font-size rule present");
+  assert.ok(
+    deliveryIndex > mdIndex,
+    ".delivery-body must come after .md so .md.delivery-body resolves to 17px",
+  );
   assert.ok(lengthPx(mobileDecl(rules, ".event-body", "font-size")) >= 16);
   assert.ok(lengthPx(mobileDecl(rules, ".item-title", "font-size")) >= 24);
   assert.ok(lengthPx(mobileDecl(rules, ".login-title", "font-size")) >= 24);
@@ -1206,11 +1281,48 @@ test("styles.css enforces mobile typography floors and touch targets", () => {
   assert.ok(lengthPx(mobileDecl(rules, ".login-input", "min-height")) >= 48);
   assert.ok(lengthPx(mobileDecl(rules, ".login-submit", "min-height")) >= 48);
 
-  for (const selector of [".tab", ".mobile-tab", ".chip--filter", ".topbar .button", ".toggle"]) {
+  for (const selector of [
+    ".button",
+    ".tab",
+    ".mobile-tab",
+    ".chip--filter",
+    ".topbar .button",
+    ".small-button",
+    ".toggle",
+    "#grafana-link",
+  ]) {
     assert.ok(lengthPx(mobileDecl(rules, selector, "min-height")) >= 40, selector + " needs a 40px touch target");
   }
+  assert.ok(lengthPx(mobileDecl(rules, ".button", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".topbar .button", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".small-button", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".toggle", "font-size")) >= 15);
   assert.equal(mobileDecl(rules, ".lightbox-close", "width"), "2.75rem");
   assert.equal(mobileDecl(rules, ".lightbox-nav", "height"), "2.75rem");
+
+  assert.ok(lengthPx(mobileDecl(rules, ".chip", "font-size")) >= 13);
+  for (const variant of [
+    ".chip--status",
+    ".chip--project",
+    ".chip--link",
+    ".chip--kind",
+    ".chip--tier",
+    ".chip--pinned",
+    ".chip--recommended",
+    ".chip--answer",
+    ".chip--ask",
+    ".chip--new",
+    ".chip--needs_you",
+    ".chip--in_progress",
+    ".chip--done",
+  ]) {
+    const ownSize = mobileDecl(rules, variant, "font-size");
+    assert.ok(
+      ownSize === undefined || lengthPx(ownSize) >= 13,
+      variant + " must resolve to at least 13px on mobile",
+    );
+  }
+  assert.ok(lengthPx(mobileDecl(rules, ".chip--filter", "font-size")) >= 15);
 
   const tinySelectors = [
     ".host-badge",
