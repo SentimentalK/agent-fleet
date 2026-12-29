@@ -857,7 +857,14 @@ function restoreItemViewState(snapshot) {
   if (typeof snapshot.scrollY === "number") window.scrollTo(0, snapshot.scrollY);
 }
 
+function setItemViewBodyClass(active) {
+  if (document.body && document.body.classList) {
+    document.body.classList.toggle("is-item-view", Boolean(active));
+  }
+}
+
 function showItemView(host, number) {
+  setItemViewBodyClass(true);
   state.view = "item";
   state.itemHost = host;
   state.itemNumber = number;
@@ -1987,6 +1994,7 @@ function cancelItemLoad() {
 
 function setTab(tab, updateHash) {
   cancelItemLoad();
+  setItemViewBodyClass(false);
   state.tab = tab === "radar" ? "radar" : "board";
   state.view = state.tab;
   document.title = (state.config && state.config.site_title) || "Fleet Board";
@@ -2039,6 +2047,7 @@ function selectTab(tab) {
 
 function showBoardView() {
   cancelItemLoad();
+  setItemViewBodyClass(false);
   state.view = "board";
   setTab("board", false);
 }
