@@ -1,6 +1,6 @@
 # Item 113: Fleet Board mobile readability and responsive UX
 
-- **Status**: In Progress
+- **Status**: Delivered (merged `23bccc8`, deployed to production; evidence below)
 - **Repo**: `agent-fleet` (public; zero external Go/Node/build deps; zero personal hostnames/IPs/usernames/secrets)
 - **Cognitive tier**: Two-stage handoff — Brain (Conductor) diagnosed live `390x844` baseline screenshots + computed DOM metrics and froze this blueprint; Hands worker implements & tests; independent Hands reviewer verifies read-only.
 - **Writable paths**: `dashboard/web/styles.css`, `dashboard/web/index.html`, `dashboard/web/login.html`, `dashboard/web/app.js`, `dashboard/web/app.test.js`, this ticket.
@@ -104,3 +104,28 @@ node --test dashboard/web/app.test.js dashboard/web/markdown.test.js
 (cd dashboard && go vet ./... && go test -race -count=1 ./...)
 python3 -m unittest discover -s tests
 ```
+
+## Outcome (2026-12-29)
+
+- Blueprint commit `8cdaf6b`; implementation & review rework commits `790f73e` (monochrome polar.sh palette, compact non-sticky mobile topbar with `body.is-item-view` tab hiding, flat edge-to-edge mobile board/detail/login layouts, typography/touch-target floors, `overflow-x: clip` guards, regression tests), `1a419c1` (radar decision-card/policy-diff wrapping, linked/project chip wrapping, decoupled flex topbar rows, WCAG AA light semantic tokens, chip/button floors, `.md` vs `.delivery-body` cascade), and `e464f81` (approval prompt/option/answer/skipped wrapping, item-hero chip wrapping, mobile `.md-table thead th` 15 px specificity, 15 px / 40 px `#grafana-link`).
+- Merge commit on `main`: `23bccc8` (`--no-ff`), pushed to `origin/main`.
+- Independent read-only reviews (`omp` / `opencode-go/deepseek-v4.1-flash`, distinct from implementation dispatches):
+  - Round 1 (`ctx_4b1c7b4f475d`): `FAIL` (P0: 0 / P1: 2 / P2: 6) — all 8 findings fixed in `1a419c1`.
+  - Round 2 (`ctx_7dd84d71f7f0`): `FAIL` (P0: 0 / P1: 1 / P2: 4) — confirmed all 8 initial findings closed; found 4 residuals, all fixed in `e464f81`.
+  - Final re-review (`ctx_741d359961b3`): **`PASS_WITH_P2` (P0: 0 / P1: 0 / P2: 1)** — confirmed all prior P1/P2 findings closed; single residual non-blocking P2 is an extreme 33–60 char host label wrapping `.host-summary` cleanly without clipping or overflow.
+- `merge_gate.py --base main --tier m` (`impl-dispatch ctx_e573c661f233`, `review-dispatch ctx_741d359961b3`): `ok: true`, all 4 checks passed (branch, clean, 3 test suites, independent review).
+- Final-tree automated tests: `node --test dashboard/web/app.test.js dashboard/web/markdown.test.js` 40/40 pass; `go vet ./... && go test -race -count=1 ./...` pass (`internal/server`, `internal/store` ok); `python3 -m unittest discover -s tests` 165/165 OK (privacy hygiene included).
+- Deploy: `k3s.deploy_image` `ok: true`, `git_sha: 23bccc840212`, image `fleet-dashboard:arm64` (`linux/arm64`), `rollout_seconds: 15.968`, `health_status: 200`.
+- Live dual-viewport verification (`390x844` mobile & `1440x900` desktop) across `/`, dense Markdown/URL item detail, multi-table detail, and `/login`:
+  - `document.documentElement.scrollWidth <= window.innerWidth` (`0 px` overflow) on every page and viewport.
+  - Mobile topbar height reduced from `179 px` sticky to `127 px` non-sticky on board and `83 px` non-sticky on item detail (`56 px` on login).
+  - Mobile computed typography improved: `.delivery-body p` `15 px -> 17 px`, `.delivery-body h4` `16 px -> 18 px`, `.item-title` `20.8 px -> 24 px`, `.card-title` `15 px -> 17 px`, `.md-table th/td` `13 px -> 15 px`, `.delivery-body code` `12.75 px -> 14.5 px`, `.search input` `15 px -> 16 px`, badges/labels `11–12 px -> 13 px`, touch targets `24.7–35.8 px -> 40–48.4 px`.
+  - Reading width reclaimed on `390 px` mobile: `.delivery-body` `328.8 px -> 358 px`, `.event-body` `300.8 px -> 343 px`.
+  - Desktop `1440x900` layout, sticky `57 px` topbar, 5-column kanban, 2-column detail with sticky sidebar, and Item 110 silent SWR indicator (`Updated HH:MM`) preserved with 0 new console/page errors.
+
+## Completion definition
+
+- R1–R5 implemented on feature branch with full automated regression coverage. (done)
+- Independent read-only final review returned `PASS_WITH_P2` with 0 P0/P1. (done)
+- `merge_gate.py --base main --tier m` passed; merged `--no-ff` into `main`, pushed, and deployed via `k3s.deploy_image`. (done)
+- Live headless Chrome verification + multimodal visual sign-off passed across `390x844` and `1440x900` for `/`, dense detail pages, and `/login`, with before/after screenshots and 5-part report saved under `.runtime/deliveries/item-113/`. (done)
