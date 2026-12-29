@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 
 const appModulePath = path.join(__dirname, "app.js");
@@ -998,4 +999,238 @@ test("leaving the item view cancels an in-flight background refresh and restores
   assert.equal(doc.title, "Fleet Board", "late item response must not overwrite board title");
   assert.match(doc.getElementById("host-summary").textContent, /Hosts Online/, "late item response must not overwrite board host summary");
   assert.equal(doc.getElementById("view-board").hidden, false);
+});
+
+test("is-item-view body class tracks item view, SWR refresh, board return and radar switch", async (t) => {
+  let current = itemPayload({ itemOverrides: { title: "Body class ticket" } });
+  const routes = {
+    "/api/config": configPayload,
+    "/api/board": boardPayload(),
+    ["/api/items/" + HOST_ID + "/107"]: () => current,
+  };
+  const harness = await createHarness({
+    pathname: "/item/" + HOST_ID + "/107",
+    routes,
+  });
+  t.after(() => harness.restore());
+  await harness.app.init();
+  const doc = harness.doc;
+
+  assert.equal(doc.body.classList.contains("is-item-view"), true, "direct item route sets is-item-view");
+
+  current = itemPayload({ itemOverrides: { title: "Body class updated" }, generatedAt: "refresh-1" });
+  await harness.app.refresh();
+  assert.match(doc.getElementById("item-root").textContent, /Body class updated/);
+  assert.equal(doc.body.classList.contains("is-item-view"), true, "Item 110 SWR refresh keeps is-item-view");
+
+  const backButton = doc.querySelectorAll("button").find((node) => node.textContent.includes("Back to Board"));
+  assert.ok(backButton, "back button rendered");
+  backButton.click();
+  await settle();
+  assert.equal(doc.getElementById("view-board").hidden, false);
+  assert.equal(doc.body.classList.contains("is-item-view"), false, "returning to board clears is-item-view");
+
+  await harness.app.showItemView(HOST_ID, 107);
+  assert.equal(doc.body.classList.contains("is-item-view"), true, "showItemView sets is-item-view");
+
+  const radarTab = doc.querySelectorAll(".tab").find((node) => node.dataset.tab === "radar");
+  assert.ok(radarTab, "radar tab rendered");
+  radarTab.click();
+  await settle();
+  await settle();
+  assert.equal(harness.app.state.view, "radar");
+  assert.equal(doc.body.classList.contains("is-item-view"), false, "switching to radar clears is-item-view");
+});
+
+const WEB_DIR = __dirname;
+
+function readWebFile(name) {
+  return fs.readFileSync(path.join(WEB_DIR, name), "utf8");
+}
+
+function extractMediaBlocks(css, query) {
+  const blocks = [];
+  let index = 0;
+  while (true) {
+    const start = css.indexOf(query, index);
+    if (start < 0) break;
+    const open = css.indexOf("{", start);
+    if (open < 0) break;
+    let depth = 0;
+    let end = -1;
+    for (let i = open; i < css.length; i += 1) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end < 0) break;
+    blocks.push(css.slice(open + 1, end));
+    index = end + 1;
+  }
+  return blocks;
+}
+
+function parseCssRules(cssText) {
+  const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = ruleRe.exec(clean))) {
+    const declarations = {};
+    for (const part of match[2].split(";")) {
+      const colon = part.indexOf(":");
+      if (colon < 0) continue;
+      const prop = part.slice(0, colon).trim().toLowerCase();
+      const value = part.slice(colon + 1).trim();
+      if (prop) declarations[prop] = value;
+    }
+    for (const rawSelector of match[1].split(",")) {
+      const selector = rawSelector.trim().replace(/\s+/g, " ");
+      if (selector) rules.push({ selector, declarations });
+    }
+  }
+  return rules;
+}
+
+function mobileRules() {
+  const css = readWebFile("styles.css");
+  return parseCssRules(extractMediaBlocks(css, "@media (max-width: 767px)").join("\n"));
+}
+
+function mobileDecl(rules, selector, prop) {
+  const target = selector.replace(/\s+/g, " ").trim();
+  let value;
+  for (const rule of rules) {
+    if (rule.selector === target && Object.prototype.hasOwnProperty.call(rule.declarations, prop)) {
+      value = rule.declarations[prop];
+    }
+  }
+  return value;
+}
+
+function lengthPx(value) {
+  const text = String(value || "").trim();
+  const rem = /^(-?[0-9.]+)rem$/.exec(text);
+  if (rem) return parseFloat(rem[1]) * 16;
+  const px = /^(-?[0-9.]+)px$/.exec(text);
+  if (px) return parseFloat(px[1]);
+  assert.fail("expected a rem or px length, got " + JSON.stringify(value));
+}
+
+test("board and login pages include responsive viewport meta", () => {
+  for (const file of ["index.html", "login.html"]) {
+    const html = readWebFile(file);
+    assert.match(
+      html,
+      /<meta\s+name="viewport"\s+content="width=device-width,\s*initial-scale=1"/,
+      file + " must declare width=device-width, initial-scale=1",
+    );
+  }
+});
+
+test("styles.css keeps monochrome polar frame and mobile topbar layout", () => {
+  const css = readWebFile("styles.css");
+  assert.match(css, /:root\s*\{[^}]*--bg:\s*#fafafa;/);
+  assert.match(css, /@media \(prefers-color-scheme: dark\)\s*\{[\s\S]*?--bg:\s*#09090b;/);
+  assert.match(css, /\.button\.primary\s*\{[^}]*background:\s*var\(--ink\);/);
+  assert.doesNotMatch(css, /\.login-page\s*\{[^}]*radial-gradient/);
+
+  const rules = mobileRules();
+  assert.equal(mobileDecl(rules, ".topbar", "position"), "static");
+  assert.equal(mobileDecl(rules, ".topbar", "box-shadow"), "none");
+  assert.equal(mobileDecl(rules, "body.is-item-view .tabs", "display"), "none");
+  assert.equal(mobileDecl(rules, ".column", "background"), "transparent");
+  assert.equal(mobileDecl(rules, ".column", "border"), "0");
+  assert.equal(mobileDecl(rules, ".column-head", "display"), "none");
+  assert.equal(mobileDecl(rules, ".column-body", "padding"), "0");
+  assert.equal(mobileDecl(rules, ".card .activity.is-idle", "display"), "none");
+  assert.equal(mobileDecl(rules, ".filter-bar .chip-row", "flex-wrap"), "nowrap");
+  assert.equal(mobileDecl(rules, ".filter-bar .chip-row", "overflow-x"), "auto");
+  assert.equal(mobileDecl(rules, ".item-card", "border-radius"), "0");
+  assert.equal(mobileDecl(rules, ".item-card", "box-shadow"), "none");
+  assert.equal(mobileDecl(rules, ".timeline-card .event", "border-radius"), "0");
+});
+
+test("styles.css enforces zero-page-overflow guards", () => {
+  const css = readWebFile("styles.css");
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.match(clean, /html\s*,\s*body\s*\{[^}]*overflow-x:\s*clip\s*;/);
+  assert.match(clean, /\.md-table-wrap\s*\{[^}]*overflow-x:\s*auto\s*;/);
+  assert.match(clean, /\.md pre,\s*\.md-code\s*\{[^}]*overflow-x:\s*auto\s*;/);
+  assert.doesNotMatch(
+    clean,
+    /(?:^|[},])\s*(?:html|body)\s*(?:,|\{)[^{}]*\{[^{}]*overflow-x:\s*hidden/im,
+    "html/body must use overflow-x: clip, never hidden (hidden breaks desktop sticky)",
+  );
+
+  const rules = mobileRules();
+  assert.equal(mobileDecl(rules, ".md-table-wrap", "overflow-x"), "auto");
+  assert.equal(mobileDecl(rules, ".md-code", "overflow-x"), "auto");
+  assert.equal(mobileDecl(rules, ".md-table td code", "white-space"), "normal");
+  assert.equal(mobileDecl(rules, ".md-table td code", "overflow-wrap"), "anywhere");
+});
+
+test("styles.css enforces mobile typography floors and touch targets", () => {
+  const rules = mobileRules();
+
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body p", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body li", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".md", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".event-body", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".item-title", "font-size")) >= 24);
+  assert.ok(lengthPx(mobileDecl(rules, ".login-title", "font-size")) >= 24);
+  assert.ok(lengthPx(mobileDecl(rules, ".brand h1", "font-size")) >= 18);
+  assert.ok(lengthPx(mobileDecl(rules, ".card-title", "font-size")) >= 17);
+  assert.ok(lengthPx(mobileDecl(rules, ".card-summary", "font-size")) >= 15);
+
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body .md-table", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".md-table th", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".md-table td", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".md-table th", "padding").split(/\s+/)[0]) >= 8);
+  for (const rule of rules) {
+    if (rule.selector.includes(".md-table") && rule.declarations["font-size"]) {
+      assert.ok(lengthPx(rule.declarations["font-size"]) >= 15, rule.selector + " must not shrink below 15px on mobile");
+    }
+  }
+
+  assert.ok(lengthPx(mobileDecl(rules, ".search input", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".login-input", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".radar-toolbar select", "font-size")) >= 16);
+  assert.ok(lengthPx(mobileDecl(rules, ".search input", "min-height")) >= 44);
+  assert.ok(lengthPx(mobileDecl(rules, ".login-input", "min-height")) >= 48);
+  assert.ok(lengthPx(mobileDecl(rules, ".login-submit", "min-height")) >= 48);
+
+  for (const selector of [".tab", ".mobile-tab", ".chip--filter", ".topbar .button", ".toggle"]) {
+    assert.ok(lengthPx(mobileDecl(rules, selector, "min-height")) >= 40, selector + " needs a 40px touch target");
+  }
+  assert.equal(mobileDecl(rules, ".lightbox-close", "width"), "2.75rem");
+  assert.equal(mobileDecl(rules, ".lightbox-nav", "height"), "2.75rem");
+
+  const tinySelectors = [
+    ".host-badge",
+    ".chip--status",
+    ".card-number",
+    ".card-age",
+    ".activity",
+    ".meta-label",
+    ".login-label",
+    ".host-summary",
+    ".refresh-status",
+    ".host-pill-meta",
+    ".gallery-caption",
+    ".status-transition",
+    ".small",
+    ".item-card-title",
+    ".subhead",
+    ".delivery-tag",
+  ];
+  for (const selector of tinySelectors) {
+    assert.ok(lengthPx(mobileDecl(rules, selector, "font-size")) >= 13, selector + " must be at least 13px on mobile");
+  }
 });
