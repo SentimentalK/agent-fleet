@@ -1216,6 +1216,45 @@ test("styles.css prevents radar and linked-pill long-token clipping", () => {
   assert.equal(mobileDecl(allRules, ".card-projects .chip", "max-width"), "100%");
 });
 
+test("styles.css wraps approval text and item badges and meets mobile table/link floors", () => {
+  const css = readWebFile("styles.css");
+  const allRules = parseCssRules(css);
+
+  for (const selector of [
+    ".ask-questions",
+    ".ask-question",
+    ".ask-options",
+    ".ask-prompt",
+    ".ask-option",
+    ".ask-answer",
+    ".skipped-answers",
+    ".worker",
+    ".worker-report summary",
+    ".status-transition",
+    ".event-actor",
+  ]) {
+    assert.equal(mobileDecl(allRules, selector, "min-width"), "0", selector + " needs min-width: 0");
+    assert.equal(mobileDecl(allRules, selector, "max-width"), "100%", selector + " needs max-width: 100%");
+    assert.equal(mobileDecl(allRules, selector, "overflow-wrap"), "anywhere", selector + " must wrap long URLs");
+    assert.equal(mobileDecl(allRules, selector, "word-break"), "break-word", selector + " must break long words");
+  }
+  assert.equal(mobileDecl(allRules, ".ask-option", "flex-wrap"), "wrap");
+  assert.equal(mobileDecl(allRules, ".ask-option .chip", "flex"), "0 0 auto");
+  assert.equal(mobileDecl(allRules, ".ask-option .chip", "max-width"), "100%");
+
+  assert.equal(mobileDecl(allRules, ".item-badges", "min-width"), "0");
+  assert.equal(mobileDecl(allRules, ".item-badges", "max-width"), "100%");
+  assert.equal(mobileDecl(allRules, ".item-badges .chip", "white-space"), "normal");
+  assert.equal(mobileDecl(allRules, ".item-badges .chip", "overflow-wrap"), "anywhere");
+  assert.equal(mobileDecl(allRules, ".item-badges .chip", "max-width"), "100%");
+
+  const rules = mobileRules();
+  assert.ok(lengthPx(mobileDecl(rules, ".md-table thead th", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, ".delivery-body .md-table thead th", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, "#grafana-link", "font-size")) >= 15);
+  assert.ok(lengthPx(mobileDecl(rules, "#grafana-link", "min-height")) >= 40);
+});
+
 test("styles.css enforces zero-page-overflow guards", () => {
   const css = readWebFile("styles.css");
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
